@@ -6,6 +6,7 @@ import java.util.Map;
 import java.util.UUID;
 
 import org.bukkit.Location;
+import org.bukkit.Material;
 import org.bukkit.World;
 import org.bukkit.inventory.ItemStack;
 
@@ -96,15 +97,27 @@ public class ItemLogger {
         return values == null ? new ItemStack[0] : values.toArray(new ItemStack[0]);
     }
 
+    public static PreparedTransaction prepareSpecifiedTransaction(Location location, ItemStack item, int action) {
+        ItemStack clonedItem = item == null ? null : item.clone();
+        ItemStack capturedItem = clonedItem != null ? clonedItem : item;
+        return new PreparedTransaction(location, (int) (System.currentTimeMillis() / 1000L), new int[] { action }, new ItemStack[][] { new ItemStack[] { capturedItem } });
+    }
+
     public static final class PreparedTransaction {
         private static final int[] ACTIONS = { ITEM_PICKUP, ITEM_DROP, ITEM_THROW, ITEM_SHOOT, ITEM_BREAK, ITEM_DESTROY, ITEM_CREATE, ITEM_SELL, ITEM_BUY };
         private final Location location;
         private final int time;
+        private final int[] actions;
         private final ItemStack[][] items;
 
         private PreparedTransaction(Location location, int time, ItemStack[][] items) {
-            this.location = location.clone();
+            this(location, time, ACTIONS, items);
+        }
+
+        private PreparedTransaction(Location location, int time, int[] actions, ItemStack[][] items) {
+            this.location = cloneLocation(location);
             this.time = time;
+            this.actions = actions;
             this.items = items;
         }
 
@@ -116,26 +129,44 @@ public class ItemLogger {
                 // Clone before merging so a retry logs from the untouched detached items
                 ItemStack[] group = ItemUtils.getContainerState(items[index]);
                 ItemUtils.mergeItems(null, group);
-                logTransaction(batch, batchCount, 0, user, location.clone(), group, ACTIONS[index], time);
+                logTransaction(batch, batchCount, 0, user, cloneLocation(location), group, actions[index], time);
             }
+        }
+
+        private static Location cloneLocation(Location location) {
+            if (location == null) {
+                return null;
+            }
+            Location cloned = location.clone();
+            return cloned != null ? cloned : location;
         }
     }
 
     protected static void logTransaction(ConsumerWriteBatch preparedStmt, int batchCount, int offset, String user, Location location, ItemStack[] items, int action) {
-        logTransaction(preparedStmt, batchCount, offset, user, location, items, action, null);
+        logTransaction(preparedStmt, batchCount, offset, user, location, items, action, null, null);
     }
 
     protected static void logTransaction(ConsumerWriteBatch preparedStmt, int batchCount, int offset, String user, Location location, ItemStack[] items, int action, Integer preparedTime) {
+        logTransaction(preparedStmt, batchCount, offset, user, location, items, action, preparedTime, null);
+    }
+
+    protected static void logTransaction(ConsumerWriteBatch preparedStmt, int batchCount, int offset, String user, Location location, ItemStack[] items, int action, Integer preparedTime, String containerKey) {
         try {
+            if (items == null || ConfigHandler.isBlacklisted(user) || (containerKey != null && ConfigHandler.isFilterBlacklisted(user, containerKey))) {
+                return;
+            }
             for (ItemStack item : items) {
-                if (item != null && item.getAmount() > 0 && !BlockUtils.isAir(item.getType())) {
+                Material itemType = item == null ? null : item.getType();
+                if (item != null && item.getAmount() > 0 && itemType != null && !BlockUtils.isAir(itemType)) {
+                    String itemKey = itemType.getKey().toString();
                     // Object[] metadata = new Object[] { slot, item.getItemMeta() };
-                    if (ConfigHandler.isFilterBlacklisted(user, item.getType().getKey().toString())){
+                    if (ConfigHandler.isFilterBlacklisted(user, itemKey)) {
                         continue;
                     }
 
-                    CoreProtectPreLogEvent event = LoggerPreLog.fire(user, location, CoreProtectPreLogEvent.Action.ITEM_TRANSACTION, action, item.getType(), null, null);
-                    if (event == null || ConfigHandler.isFilterBlacklisted(event.getUser(), item.getType().getKey().toString())) {
+                    CoreProtectPreLogEvent event = LoggerPreLog.fire(user, location, CoreProtectPreLogEvent.Action.ITEM_TRANSACTION, action, itemType, null, null);
+                    if (event == null || (containerKey != null && ConfigHandler.isFilterBlacklisted(event.getUser(), containerKey))
+                            || ConfigHandler.isFilterBlacklisted(event.getUser(), itemKey)) {
                         continue;
                     }
 
@@ -151,7 +182,7 @@ public class ItemLogger {
                     int x = eventLocation.getBlockX();
                     int y = eventLocation.getBlockY();
                     int z = eventLocation.getBlockZ();
-                    int typeId = MaterialUtils.getBlockId(item.getType().name(), true);
+                    int typeId = MaterialUtils.getBlockId(itemType.name(), true);
                     int amount = item.getAmount();
                     ItemStatement.insert(preparedStmt, batchCount, time, userId, wid, x, y, z, typeId, data, amount, action);
                 }

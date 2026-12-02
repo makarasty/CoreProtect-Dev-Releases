@@ -11,24 +11,31 @@ import java.util.StringJoiner;
 import org.bukkit.Material;
 
 import net.coreprotect.config.ConfigHandler;
+import net.coreprotect.database.DatabaseType;
 import net.coreprotect.patch.Patch;
 import net.coreprotect.utility.ErrorReporter;
 
-public class __2_19_0 {
+public class __2_19_0 implements PatchScript {
 
-    protected static boolean patch(Statement statement) {
+    @Override
+    public String version() {
+        return "2.19.0";
+    }
+
+    @Override
+    public boolean apply(Statement statement, DatabaseType databaseType) {
         try {
             String prefix = ConfigHandler.prefix;
-            boolean mysql = ConfigHandler.databaseType.isMySQL();
+            boolean mysql = databaseType != null && databaseType.isMySQL();
             String integer = mysql ? "INT" : "INTEGER";
-            LegacyPatchSchema.ensureColumn(statement, prefix + "sign", "action", integer);
+            LegacyPatchSchema.ensureColumn(statement, databaseType, prefix + "sign", "action", integer);
             if (mysql) {
                 LegacyPatchSchema.ensureMySQLIndex(statement, prefix + "sign", "wid", List.of("wid", "x", "z", "time"));
                 LegacyPatchSchema.ensureMySQLIndex(statement, prefix + "sign", "user", List.of("user", "time"));
                 LegacyPatchSchema.ensureMySQLIndex(statement, prefix + "sign", "time", List.of("time"));
             }
             else {
-                LegacyPatchSchema.ensureSQLiteIndex(statement, prefix + "sign", "sign_index", List.of("wid", "x", "z", "time"));
+                LegacyPatchSchema.ensureSQLiteIndex(statement, databaseType, prefix + "sign", "sign_index", List.of("wid", "x", "z", "time"));
                 statement.executeUpdate("CREATE INDEX IF NOT EXISTS sign_user_index ON " + prefix + "sign(user,time)");
                 statement.executeUpdate("CREATE INDEX IF NOT EXISTS sign_time_index ON " + prefix + "sign(time)");
             }
@@ -37,7 +44,7 @@ public class __2_19_0 {
             }
             for (String table : List.of("chat", "command")) {
                 String qualified = prefix + table;
-                Map<String, String> columns = LegacyPatchSchema.columns(statement, qualified);
+                Map<String, String> columns = LegacyPatchSchema.columns(statement, databaseType, qualified);
                 for (String coordinate : List.of("wid", "x", "y", "z")) {
                     if (!columns.containsKey(coordinate)) {
                         statement.executeUpdate("ALTER TABLE " + qualified + " ADD COLUMN " + coordinate + " " + integer);
@@ -64,7 +71,7 @@ public class __2_19_0 {
                 }
             }
             if (signTypes.length() > 0) {
-                LegacyPatchTransaction.run(statement, () -> markPlacedSigns(statement, prefix, signTypes.toString()));
+                LegacyPatchTransaction.run(statement, databaseType, () -> markPlacedSigns(statement, prefix, signTypes.toString()));
             }
             return true;
         }
@@ -72,6 +79,10 @@ public class __2_19_0 {
             ErrorReporter.report(e);
             return false;
         }
+    }
+
+    protected static boolean patch(Statement statement) {
+        return new __2_19_0().apply(statement);
     }
 
     private static void markPlacedSigns(Statement statement, String prefix, String signTypes) throws SQLException {

@@ -14,6 +14,7 @@ import org.bukkit.block.Block;
 import org.bukkit.block.BlockFace;
 import org.bukkit.block.Sign;
 import org.bukkit.block.data.BlockData;
+import org.bukkit.block.data.type.Candle;
 import org.bukkit.block.data.type.PointedDripstone;
 import org.bukkit.entity.Axolotl;
 import org.bukkit.entity.Entity;
@@ -67,6 +68,7 @@ public class Bukkit_v1_17 extends BukkitAdapter {
         BlockGroup.TRACK_BOTTOM.addAll(List.of(Material.CAVE_VINES, Material.CAVE_VINES_PLANT, Material.HANGING_ROOTS, Material.SPORE_BLOSSOM));
 
         BlockGroup.VINES.add(Material.CAVE_VINES);
+        BlockGroup.MULTIFACE.add(Material.GLOW_LICHEN);
 
         BlockGroup.AMETHYST.addAll(List.of(Material.SMALL_AMETHYST_BUD, Material.MEDIUM_AMETHYST_BUD, Material.LARGE_AMETHYST_BUD, Material.AMETHYST_CLUSTER));
 
@@ -207,6 +209,15 @@ public class Bukkit_v1_17 extends BukkitAdapter {
     }
 
     @Override
+    public boolean canIncrementBlockCount(BlockData blockData) {
+        if (blockData instanceof Candle) {
+            Candle candle = (Candle) blockData;
+            return candle.getCandles() < candle.getMaximumCandles();
+        }
+        return super.canIncrementBlockCount(blockData);
+    }
+
+    @Override
     public int getMinHeight(World world) {
         return world.getMinHeight();
     }
@@ -292,6 +303,8 @@ public class Bukkit_v1_17 extends BukkitAdapter {
             case CAVE_VINES:
             case CAVE_VINES_PLANT:
                 return Material.GLOW_BERRIES;
+            case BIG_DRIPLEAF_STEM:
+                return Material.BIG_DRIPLEAF;
             default:
                 return super.getPlantSeeds(material);
         }

@@ -20,6 +20,10 @@ import java.util.regex.Pattern;
 import net.coreprotect.config.Config;
 import net.coreprotect.config.ConfigHandler;
 import net.coreprotect.database.ConsumerWriteBatch.ReferenceKind;
+import net.coreprotect.database.Database;
+import net.coreprotect.database.DatabaseMappingCache;
+import net.coreprotect.patch.BuildVersion;
+import net.coreprotect.utility.Throwables;
 
 public final class ClickHouseDatabase implements AutoCloseable {
 
@@ -28,11 +32,14 @@ public final class ClickHouseDatabase implements AutoCloseable {
     private static final int MINIMUM_SERVER_MAJOR = 26;
     private static final int MINIMUM_SERVER_MINOR = 1;
     private static final Pattern SERVER_VERSION = Pattern.compile("^([0-9]+)\\.([0-9]+)(?=$|[.+-])");
+    private static final Pattern CORE_VERSION_PATTERN = Pattern.compile(
+            "\\d+\\.\\d+\\.\\d+(?:\\.\\d+)*(?:-[A-Za-z0-9][A-Za-z0-9._-]*)?(?:\\+[A-Za-z0-9][A-Za-z0-9._-]*)?");
 
     private final ClickHouseJdbc jdbc;
     private final String database;
     private final String prefix;
     private final UUID datasetId;
+    private final UUID producerId;
     private final ClickHouseIdentityAllocator identityAllocator;
     private final ClickHouseIdentityReservation identifierReservation;
     private final ClickHouseNativeClient nativeClient;
@@ -41,22 +48,52 @@ public final class ClickHouseDatabase implements AutoCloseable {
     private final ClickHouseRetention retention;
     private final ClickHouseTargetResolver targetResolver;
     private final ClickHouseWriterRegistration writerRegistration;
-    private boolean closed;
+    private final ClickHouseCatalogLock catalogLock;
+    private final DatabaseMappingCache blockDataCache = new DatabaseMappingCache();
+    private int databaseLockStatus;
+    private volatile boolean closed;
+
+    ClickHouseDatabase(ClickHouseJdbc jdbc, String database, String prefix) {
+        this.jdbc = jdbc;
+        this.nativeClient = null;
+        this.database = database;
+        this.prefix = prefix;
+        this.datasetId = UUID.randomUUID();
+        this.producerId = ClickHouseStorageIdentity.producerIdFor(this.datasetId);
+        this.identityAllocator = null;
+        this.identifierReservation = null;
+        this.writerRegistration = null;
+        this.catalogLock = null;
+        this.publisher = null;
+        this.highWaterPublisher = null;
+        this.retention = null;
+        this.targetResolver = null;
+    }
 
     private ClickHouseDatabase(ClickHouseJdbc jdbc, ClickHouseNativeClient nativeClient, String database, String prefix, UUID datasetId,
-            ClickHouseIdentityAllocator identityAllocator, ClickHouseIdentityReservation identifierReservation, ClickHouseWriterRegistration writerRegistration, UUID lookupGateOwner) {
+            ClickHouseIdentityAllocator identityAllocator, ClickHouseIdentityReservation identifierReservation, ClickHouseWriterRegistration writerRegistration,
+            ClickHouseCatalogLock catalogLock, UUID lookupGateOwner) {
+        this(jdbc, nativeClient, database, prefix, datasetId, ClickHouseStorageIdentity.producerIdFor(datasetId), identityAllocator,
+                identifierReservation, writerRegistration, catalogLock, lookupGateOwner);
+    }
+
+    private ClickHouseDatabase(ClickHouseJdbc jdbc, ClickHouseNativeClient nativeClient, String database, String prefix, UUID datasetId,
+            UUID producerId, ClickHouseIdentityAllocator identityAllocator, ClickHouseIdentityReservation identifierReservation,
+            ClickHouseWriterRegistration writerRegistration, ClickHouseCatalogLock catalogLock, UUID lookupGateOwner) {
         this.jdbc = jdbc;
         this.nativeClient = nativeClient;
         this.database = database;
         this.prefix = prefix;
         this.datasetId = datasetId;
+        this.producerId = producerId;
         this.identityAllocator = identityAllocator;
         this.identifierReservation = identifierReservation;
         this.writerRegistration = writerRegistration;
+        this.catalogLock = catalogLock;
         publisher = new ClickHouseBatchPublisher(jdbc, nativeClient, writerRegistration, database, prefix);
         highWaterPublisher = new ClickHouseHighWaterPublisher(jdbc, nativeClient, writerRegistration, database, prefix);
-        retention = new ClickHouseRetention(jdbc, database, prefix, lookupGateOwner);
-        targetResolver = new ClickHouseTargetResolver(jdbc, database, prefix, datasetId);
+        retention = new ClickHouseRetention(jdbc, database, prefix, datasetId, producerId, lookupGateOwner, writerRegistration);
+        targetResolver = new ClickHouseTargetResolver(jdbc, database, prefix, datasetId, producerId);
     }
 
     public static ClickHouseDatabase initialize(ClickHouseJdbcConfig config, String prefix) throws SQLException {
@@ -64,6 +101,10 @@ public final class ClickHouseDatabase implements AutoCloseable {
     }
 
     public static ClickHouseDatabase initialize(ClickHouseJdbcConfig config, String prefix, Path controlDirectory) throws SQLException {
+        return initialize(config, prefix, controlDirectory, false);
+    }
+
+    public static ClickHouseDatabase initialize(ClickHouseJdbcConfig config, String prefix, Path controlDirectory, boolean sharedAccess) throws SQLException {
         Objects.requireNonNull(config, "config");
         Objects.requireNonNull(controlDirectory, "controlDirectory");
         String validatedPrefix = ClickHouseIdentifiers.requirePrefix(prefix);
@@ -71,6 +112,7 @@ public final class ClickHouseDatabase implements AutoCloseable {
         ClickHouseJdbc jdbc = new ClickHouseJdbc(config);
         ClickHouseNativeClient nativeClient = null;
         ClickHouseWriterRegistration writerRegistration = null;
+        ClickHouseCatalogLock catalogLock = null;
         try {
             writerRegistration = new ClickHouseWriterRegistration(controlDirectory);
             writerRegistration.acquire();
@@ -84,27 +126,52 @@ public final class ClickHouseDatabase implements AutoCloseable {
             try (Connection connection = jdbc.openConnection()) {
                 requireServerVersion(connection);
                 requirePersistentDatabaseIdentity(connection, config.getDatabase());
+                if (!sharedAccess) {
+                    catalogLock = ClickHouseCatalogLock.acquire(connection, config.getDatabase(), validatedPrefix, schemaOwner);
+                }
+                writerRegistration.bindCatalog(jdbc, config.getDatabase(), validatedPrefix, catalogLock);
+                writerRegistration.verifyWriteOwnership(connection);
+                boolean recovered = catalogLock != null && catalogLock.recovered();
+                requireDatabaseAccess(connection, config.getDatabase(), validatedPrefix, recovered);
                 for (int index = 0; index < ClickHouseSchema.PHYSICAL_TABLE_COUNT; index++) {
                     jdbc.executeDdl(connection, statements.get(index));
                 }
                 try (Connection patch = ClickHouseJdbc.openPatchConnection(config)) {
-                    net.coreprotect.patch.script.__2_25_1.upgradeClickHouseSchema(patch, config.getDatabase(), validatedPrefix, schemaOwner);
+                    writerRegistration.verifyWriteOwnership(patch);
+                    net.coreprotect.patch.script.__2_25_1.upgradeClickHouseSchema(patch, config.getDatabase(), validatedPrefix,
+                            sharedAccess ? null : schemaOwner, writerRegistration);
+                    ClickHouseSchemaUpgrade.upgrade(patch, config.getDatabase(), validatedPrefix, writerRegistration);
                 }
                 ClickHouseSchema.validatePhysicalSchema(connection, config.getDatabase(), validatedPrefix);
                 storageIdentity = loadStorageIdentity(connection, config.getDatabase(), validatedPrefix);
-                ClickHouseLookupIndex.recoverStartup(connection, config.getDatabase(), validatedPrefix, lookupGateOwner, schemaOwner);
+                ClickHouseLookupIndex.recoverStartup(connection, config.getDatabase(), validatedPrefix,
+                        storageIdentity.getDatasetId(), storageIdentity.getProducerId(), lookupGateOwner, schemaOwner, writerRegistration);
                 for (int index = ClickHouseSchema.PHYSICAL_TABLE_COUNT; index < statements.size(); index++) {
                     jdbc.executeDdl(connection, statements.get(index));
                 }
-                remoteMarks = ClickHouseStartupReconciler.readRemote(connection, config.getDatabase(), validatedPrefix);
+                if (sharedAccess) {
+                    writerRegistration.verifyWriteOwnership(connection);
+                    requireDatabaseAccess(connection, config.getDatabase(), validatedPrefix, false);
+                }
+                remoteMarks = ClickHouseStartupReconciler.readRemote(connection, config.getDatabase(), validatedPrefix,
+                        storageIdentity.getDatasetId(), storageIdentity.getProducerId());
             }
-            ClickHouseIdentityReservation reservation = new ClickHouseIdentityReservation(jdbc, config.getDatabase(), validatedPrefix, writerId);
-            ClickHouseIdentityAllocator identityAllocator = new ClickHouseIdentityAllocator(storageIdentity.getDatasetId(), reservation, remoteMarks);
-            return new ClickHouseDatabase(jdbc, nativeClient, config.getDatabase(), validatedPrefix, storageIdentity.getDatasetId(), identityAllocator, reservation,
-                    writerRegistration, lookupGateOwner);
+            ClickHouseIdentityReservation reservation = new ClickHouseIdentityReservation(jdbc, config.getDatabase(), validatedPrefix, writerId, writerRegistration);
+            ClickHouseIdentityAllocator identityAllocator = new ClickHouseIdentityAllocator(
+                    storageIdentity.getDatasetId(), storageIdentity.getProducerId(), reservation, remoteMarks);
+            return new ClickHouseDatabase(jdbc, nativeClient, config.getDatabase(), validatedPrefix, storageIdentity.getDatasetId(),
+                    storageIdentity.getProducerId(), identityAllocator, reservation, writerRegistration, catalogLock, lookupGateOwner);
         }
         catch (SQLException | RuntimeException exception) {
             try {
+                if (catalogLock != null && !writerRegistration.catalogOwnershipLost()) {
+                    try (Connection connection = jdbc.openAuxiliaryConnection()) {
+                        catalogLock.release(connection);
+                    }
+                    catch (SQLException closeException) {
+                        exception.addSuppressed(closeException);
+                    }
+                }
                 if (writerRegistration != null) {
                     writerRegistration.close();
                 }
@@ -124,6 +191,66 @@ public final class ClickHouseDatabase implements AutoCloseable {
             }
             throw exception;
         }
+    }
+
+    static void requireDatabaseAccess(Connection connection, String database, String prefix, boolean recovered) throws SQLException {
+        String lockTable = prefix + "database_lock";
+        try (PreparedStatement statement = connection.prepareStatement("SELECT 1 FROM system.tables WHERE database=? AND name=? LIMIT 1")) {
+            statement.setString(1, database);
+            statement.setString(2, lockTable);
+            try (ResultSet rows = statement.executeQuery()) {
+                if (!rows.next()) {
+                    return;
+                }
+            }
+        }
+        String table = ClickHouseIdentifiers.qualified(database, lockTable);
+        try (PreparedStatement statement = connection.prepareStatement("SELECT 1 FROM " + table
+                + (recovered ? " WHERE status=2 LIMIT 1" : " WHERE status=2 OR (status=1 AND time>=?) LIMIT 1"))) {
+            if (!recovered) {
+                statement.setLong(1, System.currentTimeMillis() / 1000L - 15L);
+            }
+            try (ResultSet rows = statement.executeQuery()) {
+                if (rows.next()) {
+                    throw new SQLException("ClickHouse database access requires stopping the existing writer and completing any migration first.");
+                }
+            }
+        }
+    }
+
+    public boolean ownsDatabaseLock() {
+        return catalogLock != null && !closed && !hasLostWriteOwnership();
+    }
+
+    public boolean hasLostWriteOwnership() {
+        return writerRegistration != null && writerRegistration.ownershipLost();
+    }
+
+    synchronized void recordDatabaseLockStatus(int status) {
+        databaseLockStatus = status;
+    }
+
+    public synchronized void updateDatabaseLockStatus(int status) throws SQLException {
+        if (!ownsDatabaseLock()) {
+            throw new SQLException("The ClickHouse CoreProtect database lock is unavailable.");
+        }
+        try (ClickHouseWriteBatch writeBatch = newWriteBatch()) {
+            writeBatch.events().addDatabaseLockVersion(1L, (int) (System.currentTimeMillis() / 1000L), status);
+            publish(writeBatch);
+            databaseLockStatus = status;
+        }
+    }
+
+    public synchronized void releaseDatabaseLock() throws SQLException {
+        if (databaseLockStatus == Database.DATABASE_LOCK_ACTIVE) {
+            updateDatabaseLockStatus(Database.DATABASE_LOCK_INACTIVE);
+        }
+    }
+
+    public static boolean isOwnershipFailure(Throwable failure) {
+        return Throwables.anyMatch(failure, current ->
+                current instanceof ClickHouseCatalogLock.OwnershipException
+                        || current instanceof ClickHouseWriterRegistration.OwnershipException);
     }
 
     static ClickHouseStorageIdentity loadStorageIdentity(Connection connection, String database, String prefix) throws SQLException {
@@ -156,6 +283,9 @@ public final class ClickHouseDatabase implements AutoCloseable {
 
     public ClickHouseWriteBatch newWriteBatch() throws SQLException {
         ensureOpen();
+        if (writerRegistration != null) {
+            writerRegistration.ensureOwned();
+        }
         return new ClickHouseWriteBatch(identityAllocator.nextBatchIdentity(), identityAllocator);
     }
 
@@ -170,6 +300,23 @@ public final class ClickHouseDatabase implements AutoCloseable {
                 batch.events().addReference(kind, entry.getKey(), entry.getValue());
             }
             publish(batch);
+        }
+        if (kind == ReferenceKind.BLOCK_DATA) {
+            cachePublishedBlockData(identifiers);
+        }
+    }
+
+    void cachePublishedBlockData(Map<Integer, String> identifiers) {
+        if (identifiers == null || identifiers.isEmpty()) {
+            return;
+        }
+        String tableName = ClickHouseFamily.BLOCKDATA_MAP.getTableName();
+        for (Map.Entry<Integer, String> entry : identifiers.entrySet()) {
+            Integer id = entry.getKey();
+            String value = entry.getValue();
+            if (id != null && id.intValue() > 0 && value != null) {
+                blockDataCache.putData(prefix, tableName, id.intValue(), value);
+            }
         }
     }
 
@@ -193,6 +340,12 @@ public final class ClickHouseDatabase implements AutoCloseable {
             throw new IllegalArgumentException("ClickHouse identifiers cannot be negative");
         }
         ClickHouseFamily family = ClickHouseConsumerWriteBatch.referenceFamily(kind);
+        if (kind == ReferenceKind.BLOCK_DATA && id > 0) {
+            String cached = blockDataCache.dataValue(prefix, family.getTableName(), id);
+            if (cached != null) {
+                return cached;
+            }
+        }
         String column = ClickHouseConsumerWriteBatch.referenceValueColumn(kind);
         String table = ClickHouseIdentifiers.qualified(database, prefix, family.getTableName());
         String sql = "SELECT id,`" + column + "` FROM " + table + " WHERE id=? GROUP BY id,`" + column + "` LIMIT 2";
@@ -209,6 +362,9 @@ public final class ClickHouseDatabase implements AutoCloseable {
                 if (resultSet.next()) {
                     throw new SQLIntegrityConstraintViolationException("ClickHouse " + family.getTableName() + " identifier " + id + " resolves to multiple values");
                 }
+                if (kind == ReferenceKind.BLOCK_DATA && id > 0) {
+                    blockDataCache.putData(prefix, family.getTableName(), id, value);
+                }
                 return value;
             }
         }
@@ -219,6 +375,16 @@ public final class ClickHouseDatabase implements AutoCloseable {
         Objects.requireNonNull(kind, "kind");
         Objects.requireNonNull(value, "value");
         ClickHouseFamily family = ClickHouseConsumerWriteBatch.referenceFamily(kind);
+        String dataHash = kind == ReferenceKind.BLOCK_DATA ? DatabaseMappingCache.sha256Hex(value) : null;
+        if (dataHash != null) {
+            Integer cachedId = blockDataCache.dataId(prefix, family.getTableName(), dataHash);
+            if (cachedId != null) {
+                String cachedValue = blockDataCache.dataValue(prefix, family.getTableName(), cachedId.intValue());
+                if (cachedValue == null || value.equals(cachedValue)) {
+                    return cachedId.intValue();
+                }
+            }
+        }
         String column = ClickHouseConsumerWriteBatch.referenceValueColumn(kind);
         String table = ClickHouseIdentifiers.qualified(database, prefix, family.getTableName());
         String sql = "SELECT id FROM " + table + " WHERE `" + column + "`=? AND id IS NOT NULL GROUP BY id LIMIT 2";
@@ -231,6 +397,9 @@ public final class ClickHouseDatabase implements AutoCloseable {
                 int id = toIdentifier(resultSet.getLong(1), family.getTableName());
                 if (resultSet.next()) {
                     throw new SQLIntegrityConstraintViolationException("ClickHouse " + family.getTableName() + " value resolves to multiple identifiers: " + value);
+                }
+                if (dataHash != null) {
+                    blockDataCache.putData(prefix, family.getTableName(), dataHash, id, value);
                 }
                 return id;
             }
@@ -384,7 +553,7 @@ public final class ClickHouseDatabase implements AutoCloseable {
 
     private long purge(long startTime, long endTime, int worldId, List<Integer> blockTypes, boolean optimize, boolean exclusive) throws SQLException {
         ensureOpen();
-        writerRegistration.verifyOwned();
+        writerRegistration.verifyWriteOwnership();
         return retention.purge(startTime, endTime, worldId, blockTypes, optimize, exclusive);
     }
 
@@ -394,6 +563,10 @@ public final class ClickHouseDatabase implements AutoCloseable {
 
     UUID getDatasetId() {
         return datasetId;
+    }
+
+    UUID getProducerId() {
+        return producerId;
     }
 
     public void ensureCoreData(String currentVersion) throws SQLException {
@@ -470,16 +643,37 @@ public final class ClickHouseDatabase implements AutoCloseable {
         if (closed) {
             return;
         }
-        closed = true;
-        try {
-            writerRegistration.close();
-        }
-        finally {
+        try (ClickHouseJdbc closingJdbc = jdbc;
+                ClickHouseNativeClient closingNativeClient = nativeClient;
+                ClickHouseWriterRegistration closingWriter = writerRegistration) {
+            SQLException releaseFailure = null;
             try {
-                nativeClient.close();
+                if (ownsDatabaseLock()) {
+                    releaseDatabaseLock();
+                }
+            }
+            catch (SQLException exception) {
+                releaseFailure = exception;
             }
             finally {
-                jdbc.close();
+                closed = true;
+                blockDataCache.clear();
+                if (catalogLock != null && !writerRegistration.catalogOwnershipLost()) {
+                    try (Connection connection = jdbc.openAuxiliaryConnection()) {
+                        catalogLock.release(connection);
+                    }
+                    catch (SQLException exception) {
+                        if (releaseFailure == null) {
+                            releaseFailure = exception;
+                        }
+                        else {
+                            releaseFailure.addSuppressed(exception);
+                        }
+                    }
+                }
+            }
+            if (releaseFailure != null) {
+                throw releaseFailure;
             }
         }
     }
@@ -503,9 +697,15 @@ public final class ClickHouseDatabase implements AutoCloseable {
         }
     }
 
-    private static String requireCoreVersion(String version) {
-        if (version == null || !version.matches("\\d+\\.\\d+\\.\\d+")) {
-            throw new IllegalArgumentException("ClickHouse requires a three-part CoreProtect internal database version");
+    static String requireCoreVersion(String version) {
+        if (version == null || !CORE_VERSION_PATTERN.matcher(version).matches()) {
+            throw new IllegalArgumentException("ClickHouse requires a CoreProtect internal database version with at least three numeric segments");
+        }
+        try {
+            BuildVersion.parse(version);
+        }
+        catch (IllegalArgumentException exception) {
+            throw new IllegalArgumentException("ClickHouse requires a valid CoreProtect internal database version", exception);
         }
         return version;
     }

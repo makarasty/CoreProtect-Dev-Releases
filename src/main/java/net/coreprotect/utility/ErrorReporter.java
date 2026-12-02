@@ -2,6 +2,7 @@ package net.coreprotect.utility;
 
 import java.io.DataOutputStream;
 import java.net.HttpURLConnection;
+import java.net.URI;
 import java.net.URL;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
@@ -16,10 +17,10 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Pattern;
 
 import org.bukkit.Bukkit;
+import org.bukkit.Server;
 import org.json.simple.JSONObject;
 
 import net.coreprotect.config.Config;
@@ -55,8 +56,10 @@ public final class ErrorReporter {
             return size() > MAX_FINGERPRINTS;
         }
     };
-    private static final LinkedBlockingQueue<JSONObject> QUEUE = new LinkedBlockingQueue<>(MAX_QUEUE_SIZE);
-    private static final AtomicBoolean WORKER_RUNNING = new AtomicBoolean(false);
+    private static final JSONObject SHUTDOWN_SENTINEL = new JSONObject();
+    private static final Object WORKER_LOCK = new Object();
+    private static volatile LinkedBlockingQueue<JSONObject> pendingReports = new LinkedBlockingQueue<>(MAX_QUEUE_SIZE);
+    private static volatile boolean acceptingReports = true;
     private static volatile Thread workerThread;
     private static volatile long pollTimeoutMillis = DEFAULT_POLL_TIMEOUT_MILLIS;
     private static volatile ReportSender sender = ErrorReporter::sendHttp;
@@ -71,6 +74,70 @@ public final class ErrorReporter {
 
     public static boolean report(Throwable throwable, boolean printStackTrace) {
         return reportInternal(throwable, printStackTrace);
+    }
+
+    public static void enable() {
+        synchronized (WORKER_LOCK) {
+            if (!acceptingReports) {
+                LinkedBlockingQueue<JSONObject> previous = pendingReports;
+                pendingReports = new LinkedBlockingQueue<>(MAX_QUEUE_SIZE);
+                previous.clear();
+                Thread activeWorker = workerThread;
+                workerThread = null;
+                if (activeWorker != null) {
+                    activeWorker.interrupt();
+                }
+            }
+            acceptingReports = true;
+        }
+    }
+
+    public static void shutdownAndDrain(long timeoutMillis) {
+        Thread workerToJoin;
+        synchronized (WORKER_LOCK) {
+            acceptingReports = false;
+            LinkedBlockingQueue<JSONObject> reports = pendingReports;
+            if (workerThread == null && !reports.isEmpty()) {
+                startWorkerLocked();
+            }
+            workerToJoin = workerThread;
+            if (workerToJoin != null) {
+                reports.offer(SHUTDOWN_SENTINEL);
+            }
+        }
+        if (workerToJoin != null && timeoutMillis > 0L) {
+            try {
+                workerToJoin.join(timeoutMillis);
+            }
+            catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+        if (workerToJoin != null && (timeoutMillis <= 0L || workerToJoin.isAlive())) {
+            synchronized (WORKER_LOCK) {
+                if (workerThread == workerToJoin && !acceptingReports) {
+                    LinkedBlockingQueue<JSONObject> previous = pendingReports;
+                    pendingReports = new LinkedBlockingQueue<>(MAX_QUEUE_SIZE);
+                    previous.clear();
+                    workerThread = null;
+                    workerToJoin.interrupt();
+                }
+            }
+        }
+    }
+
+    public static void abortOnStartupFailure() {
+        synchronized (WORKER_LOCK) {
+            acceptingReports = false;
+            LinkedBlockingQueue<JSONObject> previous = pendingReports;
+            pendingReports = new LinkedBlockingQueue<>(MAX_QUEUE_SIZE);
+            previous.clear();
+            Thread activeWorker = workerThread;
+            workerThread = null;
+            if (activeWorker != null) {
+                activeWorker.interrupt();
+            }
+        }
     }
 
     static void setSender(ReportSender reportSender) {
@@ -91,17 +158,18 @@ public final class ErrorReporter {
         return workerThread;
     }
 
+    static int pendingReportCount() {
+        return pendingReports.size();
+    }
+
     static void reset() {
-        Thread activeWorker = workerThread;
-        workerThread = null;
-        if (activeWorker != null) {
-            activeWorker.interrupt();
-        }
+        abortOnStartupFailure();
         synchronized (SENT_FINGERPRINTS) {
             SENT_FINGERPRINTS.clear();
         }
-        QUEUE.clear();
-        WORKER_RUNNING.set(false);
+        synchronized (WORKER_LOCK) {
+            acceptingReports = true;
+        }
         pollTimeoutMillis = DEFAULT_POLL_TIMEOUT_MILLIS;
         sender = ErrorReporter::sendHttp;
     }
@@ -115,24 +183,23 @@ public final class ErrorReporter {
             throwable.printStackTrace();
         }
 
-        if (!isEnabled()) {
+        if (!acceptingReports || !isEnabled()) {
             return false;
         }
 
         String fingerprint = fingerprint(throwable);
-        if (!addFingerprint(fingerprint)) {
-            return false;
+        synchronized (WORKER_LOCK) {
+            if (!acceptingReports || !addFingerprint(fingerprint)) {
+                return false;
+            }
+            JSONObject report = buildReport(throwable, fingerprint);
+            if (!pendingReports.offer(report)) {
+                removeFingerprint(fingerprint);
+                return false;
+            }
+            startWorkerLocked();
+            return true;
         }
-
-        JSONObject report = buildReport(throwable, fingerprint);
-        boolean queued = QUEUE.offer(report);
-        if (!queued) {
-            removeFingerprint(fingerprint);
-            return false;
-        }
-
-        startWorker();
-        return true;
     }
 
     private static boolean addFingerprint(String fingerprint) {
@@ -306,18 +373,23 @@ public final class ErrorReporter {
         }
     }
 
-    private static void startWorker() {
-        if (!WORKER_RUNNING.compareAndSet(false, true)) {
+    private static void startWorkerLocked() {
+        if (workerThread != null) {
             return;
         }
 
+        final LinkedBlockingQueue<JSONObject> reports = pendingReports;
         Thread worker = new Thread(() -> {
             boolean interrupted = false;
             try {
-                while (!Thread.currentThread().isInterrupted() && (ConfigHandler.serverRunning || !QUEUE.isEmpty())) {
-                    JSONObject report = QUEUE.poll(pollTimeoutMillis, TimeUnit.MILLISECONDS);
-                    if (report == null) {
+                while (reports == pendingReports && !Thread.currentThread().isInterrupted()
+                        && ((acceptingReports && ConfigHandler.serverRunning) || !reports.isEmpty())) {
+                    JSONObject report = reports.poll(pollTimeoutMillis, TimeUnit.MILLISECONDS);
+                    if (report == null || reports != pendingReports) {
                         break;
+                    }
+                    if (report == SHUTDOWN_SENTINEL) {
+                        continue;
                     }
                     send(report);
                 }
@@ -327,12 +399,15 @@ public final class ErrorReporter {
                 Thread.currentThread().interrupt();
             }
             finally {
-                if (workerThread == Thread.currentThread()) {
-                    workerThread = null;
-                }
-                WORKER_RUNNING.set(false);
-                if (!interrupted && !Thread.currentThread().isInterrupted() && ConfigHandler.serverRunning && !QUEUE.isEmpty()) {
-                    startWorker();
+                synchronized (WORKER_LOCK) {
+                    if (workerThread == Thread.currentThread()) {
+                        workerThread = null;
+                        if (!interrupted && !Thread.currentThread().isInterrupted()
+                                && reports == pendingReports
+                                && !reports.isEmpty()) {
+                            startWorkerLocked();
+                        }
+                    }
                 }
             }
         }, "CoreProtect Error Reporter");
@@ -359,7 +434,7 @@ public final class ErrorReporter {
         HttpURLConnection connection = null;
 
         try {
-            URL url = new URL(REPORT_URL);
+            URL url = URI.create(REPORT_URL).toURL();
             connection = (HttpURLConnection) url.openConnection();
             connection.setRequestMethod("POST");
             connection.setRequestProperty("Accept-Charset", "UTF-8");
@@ -396,7 +471,8 @@ public final class ErrorReporter {
 
     private static String safeServerVersion() {
         try {
-            return Bukkit.getServer().getVersion();
+            Server server = Bukkit.getServer();
+            return server != null ? server.getVersion() : "";
         }
         catch (Exception e) {
             return "";
@@ -405,7 +481,8 @@ public final class ErrorReporter {
 
     private static String safeBukkitVersion() {
         try {
-            return Bukkit.getServer().getBukkitVersion();
+            Server server = Bukkit.getServer();
+            return server != null ? server.getBukkitVersion() : "";
         }
         catch (Exception e) {
             return "";

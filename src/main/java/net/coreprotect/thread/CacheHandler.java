@@ -11,6 +11,7 @@ import org.bukkit.Location;
 import org.bukkit.Material;
 import org.bukkit.World;
 
+import net.coreprotect.command.CommandThrottle;
 import net.coreprotect.config.ConfigHandler;
 import net.coreprotect.listener.player.PlayerDropItemListener;
 import net.coreprotect.listener.player.PlayerInteractListener;
@@ -252,7 +253,7 @@ public class CacheHandler implements Runnable {
                                 break;
                             case 7:
                                 cache = ConfigHandler.entityBlockMapper;
-                                scanTime = 5;
+                                scanTime = 60;
                                 break;
                             case 13:
                                 cache = CacheHandler.fallingBlockSpawnCache;
@@ -340,27 +341,8 @@ public class CacheHandler implements Runnable {
     }
 
     public static void cleanupThrottleCaches() {
-        long currentTime = System.currentTimeMillis();
-        evictExpiredThrottleMap(ConfigHandler.lookupThrottle, currentTime);
-        evictExpiredThrottleMap(ConfigHandler.teleportThrottle, currentTime);
-    }
-
-    private static void evictExpiredThrottleMap(Map<String, Object[]> throttleMap, long currentTime) {
-        synchronized (throttleMap) {
-            throttleMap.entrySet().removeIf(entry -> {
-                Object[] data = entry.getValue();
-                if (data == null || data.length < 2) {
-                    return true;
-                }
-                if (Boolean.TRUE.equals(data[0])) {
-                    return false;
-                }
-                if (!(data[1] instanceof Long)) {
-                    return true;
-                }
-                return (currentTime - (Long) data[1]) > THROTTLE_CACHE_TTL_MILLIS;
-            });
-        }
+        long idleThresholdNanos = TimeUnit.MILLISECONDS.toNanos(THROTTLE_CACHE_TTL_MILLIS);
+        CommandThrottle.pruneExpired(idleThresholdNanos);
     }
 
     /**

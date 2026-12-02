@@ -1,14 +1,15 @@
 package net.coreprotect.spigot;
 
 import java.lang.reflect.Method;
+import java.net.URI;
 import java.util.List;
 import java.util.UUID;
-import java.util.regex.Matcher;
 
 import org.bukkit.DyeColor;
 import org.bukkit.command.CommandSender;
 import org.bukkit.command.ConsoleCommandSender;
 import org.bukkit.entity.Entity;
+import org.bukkit.entity.Player;
 import org.bukkit.entity.Villager;
 
 import net.coreprotect.bukkit.BukkitAdapter;
@@ -16,9 +17,10 @@ import net.coreprotect.config.Config;
 import net.coreprotect.model.entity.VillagerReputationData;
 import net.coreprotect.utility.AdapterMethods;
 import net.coreprotect.utility.Chat;
+import net.coreprotect.utility.ChatComponentParser;
+import net.coreprotect.utility.ChatComponentParser.LegacyStyle;
 import net.coreprotect.utility.Color;
 import net.coreprotect.utility.StringUtils;
-import net.coreprotect.utility.Util;
 import net.coreprotect.utility.ErrorReporter;
 import net.md_5.bungee.api.ChatColor;
 import net.md_5.bungee.api.chat.BaseComponent;
@@ -88,11 +90,10 @@ public class SpigotHandler extends SpigotAdapter implements SpigotInterface {
             return;
         }
         try {
-            TextComponent component = new TextComponent(TextComponent.fromLegacyText(processComponent(data[2])));
+            TextComponent component = new TextComponent();
+            appendLegacyText(component, processComponent(data[2]), false, null, true);
             if (Config.getGlobal().HOVER_EVENTS) {
-                String tooltipText = processComponent(data[1]).replace(Color.MAGIC, "");
-                BaseComponent[] displayComponent = TextComponent.fromLegacyText(tooltipText);
-                component.setHoverEvent(new HoverEvent(HoverEvent.Action.SHOW_TEXT, new Text(displayComponent)));
+                component.setHoverEvent(new HoverEvent(HoverEvent.Action.SHOW_TEXT, new Text(buildHoverComponents(processComponent(data[1])))));
             }
             ((TextComponent) message).addExtra(component);
         }
@@ -104,59 +105,137 @@ public class SpigotHandler extends SpigotAdapter implements SpigotInterface {
     @Override
     public void setHoverEvent(Object component, String text) {
         if (Config.getGlobal().HOVER_EVENTS) {
-            ((TextComponent) component).setHoverEvent(new HoverEvent(HoverEvent.Action.SHOW_TEXT, new Text(TextComponent.fromLegacyText(text))));
+            ((TextComponent) component).setHoverEvent(new HoverEvent(HoverEvent.Action.SHOW_TEXT, new Text(buildHoverComponents(text))));
         }
     }
 
     @Override
     public void sendComponent(CommandSender sender, String string, String bypass) {
+        if (sender == null || string == null) {
+            return;
+        }
+        CommandSender.Spigot spigot = sender.spigot();
+        if (spigot == null) {
+            super.sendComponent(sender, string, bypass);
+            return;
+        }
+
         TextComponent message = new TextComponent();
-        StringBuilder builder = new StringBuilder();
+        boolean isConsole = sender instanceof ConsoleCommandSender;
+        boolean linkUrls = sender instanceof Player;
+        if (isConsole) {
+            string = Chat.downsampleDarkAqua(string);
+            bypass = Chat.downsampleDarkAqua(bypass);
+        }
 
+        ChatComponentParser.parseComponentMessage(string, bypass, linkUrls, new ChatComponentParser.ComponentSink() {
+            @Override
+            public void appendText(String text, LegacyStyle style) {
+                message.addExtra(applyStyle(new TextComponent(text), style));
+            }
+
+            @Override
+            public void appendUrl(String displayText, String url, LegacyStyle style) {
+                TextComponent linkComponent = applyStyle(new TextComponent(displayText), style);
+                linkComponent.setClickEvent(new ClickEvent(ClickEvent.Action.OPEN_URL, url));
+                message.addExtra(linkComponent);
+            }
+
+            @Override
+            public void appendCommand(String rawCommand, String rawDisplay) {
+                String command = processComponent(rawCommand);
+                TextComponent component = new TextComponent();
+                appendLegacyText(component, processComponent(rawDisplay), false, null, true);
+                component.setClickEvent(new ClickEvent(ClickEvent.Action.RUN_COMMAND, command));
+                SpigotAdapter.ADAPTER.setHoverEvent(component, StringUtils.hoverCommandFilter(command));
+                message.addExtra(component);
+            }
+
+            @Override
+            public void appendPopup(String rawHover, String rawDisplay) {
+                SpigotAdapter.ADAPTER.addHoverComponent(message, new String[] { Chat.COMPONENT_POPUP, rawHover, rawDisplay });
+            }
+
+            @Override
+            public void appendBypass(String bypassText) {
+                message.addExtra(bypassText);
+            }
+        });
+
+        spigot.sendMessage(message);
+    }
+
+    @Override
+    public void sendMessage(CommandSender sender, String message) {
+        if (sender == null || message == null) {
+            return;
+        }
+        if (!(sender instanceof ConsoleCommandSender) && sender instanceof Player) {
+            Player.Spigot spigot = ((Player) sender).spigot();
+            if (spigot != null) {
+                TextComponent root = new TextComponent();
+                appendLegacyText(root, message, true, null, true);
+                spigot.sendMessage(root);
+                return;
+            }
+        }
+        sendPlainFallback(sender, message);
+    }
+
+    @Override
+    public void sendLink(CommandSender sender, String label, String display, String url) {
+        sendLink(sender, label, display, null, url);
+    }
+
+    @Override
+    public void sendLink(CommandSender sender, String label, String display, String suffix, String url) {
+        if (sender == null) {
+            return;
+        }
+        String safeLabel = label == null ? "" : label;
+        String safeDisplay = display == null ? "" : display;
+        String safeSuffix = suffix == null ? "" : suffix;
+        URI uri = ChatComponentParser.parseHttpUri(url);
+        if (sender instanceof ConsoleCommandSender || !(sender instanceof Player) || uri == null) {
+            sendPlainFallback(sender, safeLabel + safeDisplay + safeSuffix);
+            return;
+        }
+        Player.Spigot spigot = ((Player) sender).spigot();
+        if (spigot == null) {
+            sendPlainFallback(sender, safeLabel + safeDisplay + safeSuffix);
+            return;
+        }
+        TextComponent root = new TextComponent();
+        LegacyStyle style = appendLegacyText(root, safeLabel, false, null, true);
+        if (!safeDisplay.isEmpty()) {
+            TextComponent displayContainer = new TextComponent();
+            style = appendLegacyText(displayContainer, safeDisplay, false, style, true);
+            ClickEvent clickEvent = new ClickEvent(ClickEvent.Action.OPEN_URL, uri.toString());
+            if (displayContainer.getExtra() != null) {
+                for (BaseComponent part : displayContainer.getExtra()) {
+                    part.setClickEvent(clickEvent);
+                    root.addExtra(part);
+                }
+            }
+        }
+        if (!safeSuffix.isEmpty()) {
+            appendLegacyText(root, safeSuffix, false, style, true);
+        }
+        spigot.sendMessage(root);
+    }
+
+    private static void sendPlainFallback(CommandSender sender, String message) {
         if (sender instanceof ConsoleCommandSender) {
-            string = string.replace(SpigotHandler.DARK_AQUA.toString(), ChatColor.DARK_AQUA.toString());
+            message = Chat.downsampleDarkAqua(message);
         }
+        sender.sendMessage(message);
+    }
 
-        Matcher matcher = Util.tagParser.matcher(string);
-        while (matcher.find()) {
-            String value = matcher.group(1);
-            if (value != null) {
-                if (builder.length() > 0) {
-                    addBuilder(message, builder);
-                }
-
-                String[] data = value.split("\\|", 3);
-                if (data.length < 3) {
-                    builder.append(Chat.COMPONENT_TAG_OPEN).append(value).append(Chat.COMPONENT_TAG_CLOSE);
-                }
-                else if (data[0].equals(Chat.COMPONENT_COMMAND)) {
-                    String command = processComponent(data[1]);
-                    TextComponent component = new TextComponent(TextComponent.fromLegacyText(processComponent(data[2])));
-                    component.setClickEvent(new ClickEvent(ClickEvent.Action.RUN_COMMAND, command));
-                    SpigotAdapter.ADAPTER.setHoverEvent(component, StringUtils.hoverCommandFilter(command));
-                    message.addExtra(component);
-                }
-                else if (data[0].equals(Chat.COMPONENT_POPUP)) {
-                    SpigotAdapter.ADAPTER.addHoverComponent(message, data);
-                }
-                else {
-                    builder.append(Chat.COMPONENT_TAG_OPEN).append(value).append(Chat.COMPONENT_TAG_CLOSE);
-                }
-            }
-            else {
-                builder.append(matcher.group(2));
-            }
-        }
-
-        if (builder.length() > 0) {
-            addBuilder(message, builder);
-        }
-
-        if (bypass != null) {
-            message.addExtra(bypass);
-        }
-
-        sender.spigot().sendMessage(message);
+    private static BaseComponent[] buildHoverComponents(String text) {
+        TextComponent hoverRoot = new TextComponent();
+        appendLegacyText(hoverRoot, text, false, null, false);
+        List<BaseComponent> extras = hoverRoot.getExtra();
+        return extras == null ? new BaseComponent[0] : extras.toArray(new BaseComponent[0]);
     }
 
     @Override
@@ -215,21 +294,51 @@ public class SpigotHandler extends SpigotAdapter implements SpigotInterface {
         }
     }
 
-    private static void addBuilder(TextComponent message, StringBuilder builder) {
-        String text = Chat.unescapeComponentTags(builder.toString());
-        String[] splitBuilder = text.split(SpigotHandler.DARK_AQUA.toString());
-        for (int i = 0; i < splitBuilder.length; i++) {
-            if (i > 0) {
-                TextComponent textComponent = new TextComponent(splitBuilder[i]);
-                textComponent.setColor(SpigotHandler.DARK_AQUA);
-                message.addExtra(textComponent);
+    private static LegacyStyle appendLegacyText(TextComponent root, String text, boolean linkUrls, LegacyStyle initialStyle, boolean allowObfuscated) {
+        return ChatComponentParser.appendLegacyText(text, linkUrls, initialStyle, allowObfuscated, new ChatComponentParser.SegmentSink() {
+            @Override
+            public void appendText(String segment, LegacyStyle style) {
+                root.addExtra(applyStyle(new TextComponent(segment), style));
             }
-            else {
-                message.addExtra(splitBuilder[i]);
+
+            @Override
+            public void appendUrl(String displayText, String url, LegacyStyle style) {
+                TextComponent linkComponent = applyStyle(new TextComponent(displayText), style);
+                linkComponent.setClickEvent(new ClickEvent(ClickEvent.Action.OPEN_URL, url));
+                root.addExtra(linkComponent);
+            }
+        });
+    }
+
+    private static TextComponent applyStyle(TextComponent component, LegacyStyle style) {
+        if (style == null || style == LegacyStyle.EMPTY) {
+            return component;
+        }
+        if (style.hexColor() != null) {
+            component.setColor(ChatColor.of("#" + style.hexColor()));
+        }
+        else if (style.legacyColorChar() != '\0') {
+            ChatColor color = ChatColor.getByChar(style.legacyColorChar());
+            if (color != null) {
+                component.setColor(color);
             }
         }
-
-        builder.setLength(0);
+        if (style.bold()) {
+            component.setBold(Boolean.TRUE);
+        }
+        if (style.italic()) {
+            component.setItalic(Boolean.TRUE);
+        }
+        if (style.underlined()) {
+            component.setUnderlined(Boolean.TRUE);
+        }
+        if (style.strikethrough()) {
+            component.setStrikethrough(Boolean.TRUE);
+        }
+        if (style.obfuscated()) {
+            component.setObfuscated(Boolean.TRUE);
+        }
+        return component;
     }
 
 }

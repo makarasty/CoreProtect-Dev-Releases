@@ -16,6 +16,8 @@ import net.coreprotect.database.statement.UserStatement;
 import net.coreprotect.language.Phrase;
 import net.coreprotect.language.Selector;
 import net.coreprotect.listener.channel.PluginChannelListener;
+import net.coreprotect.model.action.LookupActions;
+import net.coreprotect.model.lookup.InspectSessionStore;
 import net.coreprotect.utility.ChatUtils;
 import net.coreprotect.utility.Color;
 import net.coreprotect.utility.MaterialUtils;
@@ -24,6 +26,10 @@ import net.coreprotect.utility.WorldUtils;
 public class InteractionLookup {
 
     public static String performLookup(String command, Statement statement, Block block, CommandSender commandSender, int offset, int page, int limit) {
+        return performLookup(command, statement, block, commandSender, offset, page, limit, ConfigHandler.inspectSessionStore().generation());
+    }
+
+    public static String performLookup(String command, Statement statement, Block block, CommandSender commandSender, int offset, int page, int limit, long inspectGeneration) {
         String result = "";
 
         try {
@@ -44,7 +50,7 @@ public class InteractionLookup {
                 checkTime = time - offset;
             }
 
-            String where = LocationQuery.predicate("wid", " = " + worldId) + " AND " + LocationQuery.predicate("x", " = " + x) + " AND " + LocationQuery.predicate("z", " = " + z) + " AND y = " + y + " AND action=2 AND time >= " + checkTime;
+            String where = LocationQuery.predicate("wid", " = " + worldId) + " AND " + LocationQuery.predicate("x", " = " + x) + " AND " + LocationQuery.predicate("z", " = " + z) + " AND y = " + y + " AND action=" + LookupActions.INTERACTION + " AND time >= " + checkTime;
             String spatialTable = ConfigHandler.databaseType.isDuckDB()
                     ? DuckDBLookupQuery.spatialTable(statement.getConnection(), "block", worldId, x, x, z, z, "spatial_rows") : null;
             String columns = "time," + ConfigHandler.databaseType.getUserColumn() + ",action,type,data,rolled_back";
@@ -85,10 +91,14 @@ public class InteractionLookup {
                     if (target.length() > 0 && !target.contains(":")) {
                         target = "minecraft:" + target.toLowerCase(Locale.ROOT) + "";
                     }
+                    String storedBlockName = MaterialUtils.getBlockName(resultType);
+                    String tooltipType = ChatUtils.normalizeTooltipType(storedBlockName != null && !storedBlockName.isEmpty() ? storedBlockName : target);
 
                     target = InspectorLookup.displayTarget(target);
+                    String dataText = resultData > 0 ? Integer.toString(resultData) : null;
+                    String tooltip = ChatUtils.buildDetailsTooltip(null, tooltipType, null, dataText, rbFormat.length() > 0);
 
-                    resultBuilder.append(timeAgo + " " + Color.WHITE + "- ").append(Phrase.build(Phrase.LOOKUP_INTERACTION, Color.DARK_AQUA + rbFormat + resultUser + Color.WHITE + rbFormat, Color.DARK_AQUA + rbFormat + target + Color.WHITE, Selector.FIRST)).append("\n");
+                    resultBuilder.append(timeAgo + " " + Color.WHITE + "- ").append(Phrase.build(Phrase.LOOKUP_INTERACTION, Color.DARK_AQUA + rbFormat + resultUser + Color.WHITE + rbFormat, ChatUtils.createTooltip(Color.DARK_AQUA + rbFormat + target, tooltip) + Color.WHITE, Selector.FIRST)).append("\n");
                     PluginChannelListener.getInstance().sendData(commandSender, resultTime, Phrase.LOOKUP_INTERACTION, Selector.FIRST, resultUser, target, -1, x, y, z, worldId, rbFormat, false, false);
                 }
             }
@@ -111,9 +121,15 @@ public class InteractionLookup {
                 }
             }
 
-            String name = commandSender.getName();
+            String name = ConfigHandler.sessionIdentity(commandSender);
             String history = x + "." + y + "." + z + "." + worldId + ".2." + limit;
+            long updatedAt = ConfigHandler.nextSessionTimestamp();
+            InspectSessionStore.InspectSession inspectSession = new InspectSessionStore.InspectSession(
+                    7, x, y, z, worldId, x, y, z, page, limit, null, history, updatedAt);
             LookupThrottle.publish(name, () -> {
+                if (!ConfigHandler.inspectSessionStore().putIfCurrent(inspectGeneration, name, inspectSession)) {
+                    return;
+                }
                 ConfigHandler.lookupPage.put(name, page);
                 ConfigHandler.lookupType.put(name, 7);
                 ConfigHandler.lookupCommand.put(name, history);

@@ -17,12 +17,14 @@ import net.coreprotect.utility.LookupThrottle;
 import net.coreprotect.database.Database;
 import net.coreprotect.database.DuckDBLookupQuery;
 import net.coreprotect.database.LocationQuery;
+import net.coreprotect.database.rollback.RollbackUtil;
 import net.coreprotect.database.statement.EntitySpawnStatement;
 import net.coreprotect.database.statement.UserStatement;
 import net.coreprotect.language.Phrase;
 import net.coreprotect.language.Selector;
 import net.coreprotect.listener.channel.PluginChannelListener;
 import net.coreprotect.model.entity.EntitySpawnRecord;
+import net.coreprotect.model.lookup.InspectSessionStore;
 import net.coreprotect.utility.ChatUtils;
 import net.coreprotect.utility.Color;
 import net.coreprotect.utility.ItemUtils;
@@ -38,10 +40,18 @@ public class ChestTransactionLookup {
     }
 
     public static List<String> performLookup(String command, Statement statement, Location l, CommandSender commandSender, int page, int limit, boolean exact, Integer entitySpawnRowId) {
+        return performLookup(command, statement, l, commandSender, page, limit, exact, entitySpawnRowId, ConfigHandler.inspectSessionStore().generation());
+    }
+
+    public static List<String> performLookup(String command, Statement statement, Location l, CommandSender commandSender, int page, int limit, boolean exact, Integer entitySpawnRowId, long inspectGeneration) {
         List<String> result = new ArrayList<>();
-        String name = commandSender.getName();
+        String name = ConfigHandler.sessionIdentity(commandSender);
         if (entitySpawnRowId == null) {
-            LookupThrottle.publish(name, () -> ConfigHandler.lookupEntityContainer.remove(name));
+            LookupThrottle.publish(name, () -> {
+                if (ConfigHandler.inspectSessionStore().isCurrentGeneration(inspectGeneration)) {
+                    ConfigHandler.lookupEntityContainer.remove(name);
+                }
+            });
         }
 
         try {
@@ -134,7 +144,11 @@ public class ChestTransactionLookup {
                     int resultY = results.getInt("y");
                     int resultZ = results.getInt("z");
                     byte[] resultMetadata = DatabaseUtils.getBytes(results, "metadata");
-                    String tooltip = ItemUtils.getEnchantments(resultMetadata, resultType, resultAmount);
+                    String itemTooltip = ItemUtils.getEnchantments(resultMetadata, resultType, resultAmount);
+                    RollbackUtil.ContainerItem containerItem = ItemUtils.decodeContainerItem(resultMetadata, resultType, resultAmount);
+                    Integer slot = (containerItem != null && containerItem.armorStand() && containerItem.slot() >= 0) ? Integer.valueOf(containerItem.slot()) : null;
+                    String faceData = containerItem != null ? containerItem.faceData() : null;
+                    String dataText = (faceData != null && !faceData.isEmpty()) ? faceData : (resultData != 0 ? Integer.toString(resultData) : null);
 
                     String resultUser = UserStatement.getName(statement.getConnection(), resultUserId);
                     String timeAgo = ChatUtils.getTimeSince(resultTime, time, true);
@@ -155,8 +169,11 @@ public class ChestTransactionLookup {
                     if (target.length() > 0 && !target.contains(":")) {
                         target = "minecraft:" + target.toLowerCase(Locale.ROOT) + "";
                     }
+                    String storedBlockName = MaterialUtils.getBlockName(resultType);
+                    String tooltipType = ChatUtils.normalizeTooltipType(storedBlockName != null && !storedBlockName.isEmpty() ? storedBlockName : target);
 
                     target = InspectorLookup.displayTarget(target);
+                    String tooltip = ChatUtils.buildDetailsTooltip(itemTooltip, tooltipType, slot, dataText, rbFormat.length() > 0);
 
                     String coordinateInfo = "";
                     if (entitySpawnRowId != null && (displayWorldId != resultWorldId || displayX != resultX || displayY != resultY || displayZ != resultZ)) {
@@ -186,12 +203,28 @@ public class ChestTransactionLookup {
             String history = entitySpawnRowId == null && !exact
                     ? x + "." + y + "." + z + "." + worldId + "." + x2 + "." + y2 + "." + z2 + "." + limit
                     : displayX + "." + displayY + "." + displayZ + "." + displayWorldId + "." + displayX + "." + displayY + "." + displayZ + "." + limit;
+            int scopeX = entitySpawnRowId == null && !exact ? x : displayX;
+            int scopeY = entitySpawnRowId == null && !exact ? y : displayY;
+            int scopeZ = entitySpawnRowId == null && !exact ? z : displayZ;
+            int scopeWorldId = entitySpawnRowId == null && !exact ? worldId : displayWorldId;
+            int scopeX2 = entitySpawnRowId == null && !exact ? x2 : displayX;
+            int scopeY2 = entitySpawnRowId == null && !exact ? y2 : displayY;
+            int scopeZ2 = entitySpawnRowId == null && !exact ? z2 : displayZ;
+            long updatedAt = ConfigHandler.nextSessionTimestamp();
+            InspectSessionStore.InspectSession inspectSession = new InspectSessionStore.InspectSession(
+                    1, scopeX, scopeY, scopeZ, scopeWorldId, scopeX2, scopeY2, scopeZ2, page, limit, entitySpawnRowId, history, updatedAt);
             LookupThrottle.publish(name, () -> {
+                if (!ConfigHandler.inspectSessionStore().putIfCurrent(inspectGeneration, name, inspectSession)) {
+                    return;
+                }
                 ConfigHandler.lookupType.put(name, 1);
                 ConfigHandler.lookupPage.put(name, page);
                 ConfigHandler.lookupCommand.put(name, history);
                 if (entitySpawnRowId != null) {
                     ConfigHandler.lookupEntityContainer.put(name, entitySpawnRowId);
+                }
+                else {
+                    ConfigHandler.lookupEntityContainer.remove(name);
                 }
             });
         }

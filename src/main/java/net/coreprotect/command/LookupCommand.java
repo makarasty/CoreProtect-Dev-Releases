@@ -1,7 +1,11 @@
 package net.coreprotect.command;
 
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.function.Supplier;
 
 import org.bukkit.Bukkit;
@@ -23,6 +27,7 @@ import net.coreprotect.command.lookup.StandardLookupThread;
 import net.coreprotect.command.parser.ActionParser;
 import net.coreprotect.command.parser.LocationParser;
 import net.coreprotect.command.parser.MessageFilterParser;
+import net.coreprotect.command.parser.ParserUtils;
 import net.coreprotect.command.parser.RollbackStateParser;
 import net.coreprotect.command.parser.TimeParser;
 import net.coreprotect.command.parser.WorldParser;
@@ -32,13 +37,18 @@ import net.coreprotect.language.Phrase;
 import net.coreprotect.language.Selector;
 import net.coreprotect.model.action.EntityActionFilter;
 import net.coreprotect.model.action.LookupActions;
+import net.coreprotect.model.lookup.InspectSessionStore;
 import net.coreprotect.model.lookup.LookupOutputMode;
 import net.coreprotect.model.lookup.LookupSession;
+import net.coreprotect.model.lookup.LookupSessionStore;
+import net.coreprotect.model.lookup.PageRequest;
 import net.coreprotect.model.lookup.StandardLookupRequest;
 import net.coreprotect.model.lookup.LookupRollbackState;
+import net.coreprotect.services.CoreProtectRuntime;
 import net.coreprotect.utility.Chat;
 import net.coreprotect.utility.ChatMessage;
 import net.coreprotect.utility.Color;
+import net.coreprotect.utility.Util;
 import net.coreprotect.utility.WorldUtils;
 import net.coreprotect.utility.ErrorReporter;
 
@@ -54,24 +64,47 @@ public class LookupCommand {
             LookupActions.USERNAME, "coreprotect.lookup.username",
             LookupActions.SIGN, "coreprotect.lookup.sign");
 
+    protected static void runPage(CommandSender player, Command command, String label, boolean permission, String[] subArgs) {
+        String[] safeSubArgs = subArgs == null ? new String[0] : subArgs;
+        String[] fullArgs = new String[safeSubArgs.length + 1];
+        fullArgs[0] = "page";
+        System.arraycopy(safeSubArgs, 0, fullArgs, 1, safeSubArgs.length);
+        runCommand(player, command, label, permission, fullArgs);
+    }
+
     public static void runCommand(CommandSender player, Command command, boolean permission, String[] args) {
-        int resultc = args.length;
-        if (resultc == 0) {
-            Chat.sendMessage(player, Color.DARK_AQUA + "CoreProtect " + Color.WHITE + "- " + Phrase.build(Phrase.MISSING_PARAMETERS, "/co l <params>"));
+        runCommand(player, command, resolveLabel(null, command), permission, args);
+    }
+
+    public static void runCommand(CommandSender player, Command command, String label, boolean permission, String[] args) {
+        String safeLabel = resolveLabel(label, command);
+        if (args == null || args.length == 0) {
+            Chat.sendMessage(player, Color.DARK_AQUA + "CoreProtect " + Color.WHITE + "- " + Phrase.build(Phrase.MISSING_PARAMETERS, "/" + safeLabel + " l <params>"));
             return;
         }
-        if (handlePagination(player, command, permission, args)) {
+        int resultc = args.length;
+        if (handlePagination(player, command, safeLabel, permission, args)) {
             return;
         }
         MessageFilterParser.ParseResult messageFilterResult = CommandParser.parseMessageFilters(args);
         args = messageFilterResult.getArguments();
         List<String> argFilters = messageFilterResult.getFilters();
+        String unknownArgument = CommandParser.findUnknownKeyValueArgument(args, true, true);
+        if (unknownArgument != null) {
+            Chat.sendMessage(player, Color.DARK_AQUA + "CoreProtect " + Color.WHITE + "- " + Phrase.build(Phrase.INVALID_PARAMETER, unknownArgument));
+            return;
+        }
         if (!CommandParser.validateCoordinates(player, args)) {
             return;
         }
         TimeParser.ParsedTime requestedTime = TimeParser.parseDurationArguments(args);
         if (requestedTime.invalidArgument() != null) {
-            Chat.sendMessage(player, Color.DARK_AQUA + "CoreProtect " + Color.WHITE + "- " + Phrase.build(Phrase.INVALID_PARAMETER, requestedTime.invalidArgument()));
+            if (requestedTime.isInvalidTimeRange()) {
+                Chat.sendMessage(player, Color.DARK_AQUA + "CoreProtect " + Color.WHITE + "- " + Phrase.build(Phrase.INVALID_TIME_RANGE, "t:1d-1h"));
+            }
+            else {
+                Chat.sendMessage(player, Color.DARK_AQUA + "CoreProtect " + Color.WHITE + "- " + Phrase.build(Phrase.INVALID_PARAMETER, requestedTime.invalidArgument()));
+            }
             return;
         }
         String worldFilterName = WorldParser.parseWorldFilterName(args, true);
@@ -79,9 +112,9 @@ public class LookupCommand {
         String pendingWorldName = null;
         if (worldFilterName != null && !worldFilterName.isEmpty()) {
             argWid = ConfigHandler.worlds.getOrDefault(worldFilterName, -1);
-            if (argWid <= 0) {
+            if (argWid <= 0 && (!CoreProtectRuntime.hasBoundActiveRuntime() || CoreProtectRuntime.active().isReadyForCommand())) {
                 argWid = WorldUtils.matchWorld("#" + worldFilterName);
-                if (argWid <= 0 || (ConfigHandler.databaseType.isClickHouse() && !ConfigHandler.worlds.containsKey(worldFilterName))) {
+                if (argWid <= 0 || (ConfigHandler.databaseType != null && ConfigHandler.databaseType.isClickHouse() && !ConfigHandler.worlds.containsKey(worldFilterName))) {
                     pendingWorldName = worldFilterName;
                 }
             }
@@ -104,7 +137,12 @@ public class LookupCommand {
         long[] argTime = requestedTime.sortedSeconds();
         long startTime = argTime[0];
         long endTime = argTime[1];
-        int parseRows = CommandParser.parseRows(args);
+        PageRequest filteredPage = PageRequest.extractFilteredPage(args.length > 1 ? Arrays.asList(args).subList(1, args.length) : Collections.emptyList());
+        if (filteredPage == null) {
+            sendPageUsage(player, safeLabel);
+            return;
+        }
+        int parseRows = filteredPage.rows;
         boolean summary = CommandParser.parseSummary(args);
         LookupOutputMode outputMode = summary ? LookupOutputMode.SUMMARY
                 : CommandParser.parseCount(args) ? LookupOutputMode.COUNT : LookupOutputMode.DETAIL;
@@ -134,7 +172,7 @@ public class LookupCommand {
         boolean pageLookup = isTextOrSessionLookup(argAction);
 
         if (!permission) {
-            if (!pageLookup || !player.hasPermission("coreprotect.inspect")) {
+            if (args[0].equalsIgnoreCase("near") || !pageLookup || !player.hasPermission("coreprotect.inspect")) {
                 Chat.sendMessage(player, new ChatMessage(Phrase.build(Phrase.NO_PERMISSION)).build());
                 return;
             }
@@ -143,7 +181,7 @@ public class LookupCommand {
             return;
         }
         if (resultc < 2) {
-            Chat.sendMessage(player, Color.DARK_AQUA + "CoreProtect " + Color.WHITE + "- " + Phrase.build(Phrase.MISSING_PARAMETERS, "/co l <params>"));
+            Chat.sendMessage(player, Color.DARK_AQUA + "CoreProtect " + Color.WHITE + "- " + Phrase.build(Phrase.MISSING_PARAMETERS, "/" + safeLabel + " l <params>"));
             return;
         }
         if (argAction.contains(-1)) {
@@ -177,9 +215,26 @@ public class LookupCommand {
         if (!checkLookupThrottle(player)) {
             return;
         }
-        boolean near = args[0].equals("near") && player.hasPermission("coreprotect.lookup.near");
-        if (!near && !hasLookupActionPermissions(player, argAction)) {
+        boolean nearCommand = args[0].equalsIgnoreCase("near");
+        if (nearCommand && !player.hasPermission("coreprotect.lookup.near")) {
             sendNoPermission(player);
+            return;
+        }
+        boolean hasContainer = argUsers.contains("#container");
+        boolean customNearScope = nearCommand && (hasCoordinateFlag(args) || hasContainer
+                || worldFilterName != null || worldedit || forceglobal
+                || argRadius == null || !isExactNearDefaultRadius(lo, argRadius));
+        if (customNearScope && !player.hasPermission("coreprotect.lookup")) {
+            sendNoPermission(player);
+            return;
+        }
+        boolean boundedNear = nearCommand && !customNearScope;
+        if ((!boundedNear || !argAction.isEmpty()) && !hasLookupActionPermissions(player, argAction)) {
+            sendNoPermission(player);
+            return;
+        }
+        if (nearCommand && !hasContainer && (lo == null || lo.getWorld() == null)) {
+            Chat.sendMessage(player, Color.DARK_AQUA + "CoreProtect " + Color.WHITE + "- " + Phrase.build(Phrase.COMMAND_PLAYERS));
             return;
         }
         if (pageLookup) {
@@ -214,12 +269,13 @@ public class LookupCommand {
             argExcludeUsers.add("#hopper");
         }
 
-        int defaultRows = outputMode == LookupOutputMode.SUMMARY ? 8 : 4;
-        if (outputMode != LookupOutputMode.SUMMARY && (argAction.contains(LookupActions.CHAT) || argAction.contains(LookupActions.COMMAND)
-                || argAction.contains(LookupActions.USERNAME) || LookupActions.isInventoryLookup(argAction))) {
-            defaultRows = 7;
-        }
+        int defaultRows = outputMode == LookupOutputMode.SUMMARY ? 8 : defaultLookupRows(player, lo, worldFilterName, argWid, pendingWorldName);
         int rows = limitRows(player, parseRows > 0 ? parseRows : defaultRows);
+        int requestedPage = filteredPage.page;
+        if ((long) requestedPage * rows > Integer.MAX_VALUE) {
+            sendPageUsage(player, safeLabel);
+            return;
+        }
 
         int g = 1;
         if (argUsers.contains("#global")) {
@@ -277,7 +333,7 @@ public class LookupCommand {
             }
 
             if (rollbackusers.size() == 1 && rollbackusers.contains("#global") && argAction.contains(LookupActions.USERNAME)) {
-                Chat.sendMessage(player, Color.DARK_AQUA + "CoreProtect " + Color.WHITE + "- " + Phrase.build(Phrase.MISSING_PARAMETERS, "/co l a:username u:<user>"));
+                Chat.sendMessage(player, Color.DARK_AQUA + "CoreProtect " + Color.WHITE + "- " + Phrase.build(Phrase.MISSING_PARAMETERS, "/" + safeLabel + " l a:username u:<user>"));
                 return;
             }
 
@@ -289,7 +345,7 @@ public class LookupCommand {
 
                 StandardLookupRequest.Scope container = containerScope(player.getName());
                 if (container != null) {
-                    if (!near && !player.hasPermission("coreprotect.lookup.container")) {
+                    if (!player.hasPermission("coreprotect.lookup.container")) {
                         sendNoPermission(player);
                         return;
                     }
@@ -318,9 +374,10 @@ public class LookupCommand {
                 long timeEnd = endTime > 0 ? now - endTime : 0;
                 StandardLookupRequest.Filters filters = new StandardLookupRequest.Filters(rollbackusers, argBlocks, argExclude, argExcludeUsers, argAction, argEntityActionFilter, argFilters);
                 StandardLookupRequest.Scope scope = new StandardLookupRequest.Scope(lo, x, y, z, wid, argWid, pendingWorldName, timeStart, timeEnd, argRadius);
-                StandardLookupRequest.Origin origin = near ? StandardLookupRequest.Origin.NEAR
+                StandardLookupRequest.Origin origin = nearCommand ? StandardLookupRequest.Origin.NEAR
                         : permission ? StandardLookupRequest.Origin.LOOKUP : StandardLookupRequest.Origin.INSPECT;
-                startStandardLookup(player, command, new StandardLookupRequest(filters, scope, 1, rows, outputMode, rollbackState, origin), null);
+                boolean requiresLookupPermission = origin == StandardLookupRequest.Origin.LOOKUP || customNearScope;
+                startStandardLookup(player, command, new StandardLookupRequest(filters, scope, requestedPage, rows, outputMode, rollbackState, origin, requiresLookupPermission), null);
             }
             catch (Exception e) {
                 ErrorReporter.report(e);
@@ -337,7 +394,7 @@ public class LookupCommand {
                 return;
             }
             else {
-                Chat.sendMessage(player, Color.DARK_AQUA + "CoreProtect " + Color.WHITE + "- " + Phrase.build(Phrase.MISSING_PARAMETERS, "/co l <params>"));
+                Chat.sendMessage(player, Color.DARK_AQUA + "CoreProtect " + Color.WHITE + "- " + Phrase.build(Phrase.MISSING_PARAMETERS, "/" + safeLabel + " l <params>"));
             }
         }
     }
@@ -372,9 +429,37 @@ public class LookupCommand {
         return true;
     }
 
+    private static boolean hasCoordinateFlag(String[] args) {
+        if (args == null) {
+            return false;
+        }
+        for (int index = 1; index < args.length; index++) {
+            if (LocationParser.stripCoordinatePrefix(ParserUtils.normalize(args[index])) != null) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isExactNearDefaultRadius(Location lo, Integer[] radius) {
+        return lo != null && lo.getWorld() != null && radius != null && radius.length >= 7 && radius[0] == 5
+                && Objects.equals(radius[1], Util.clampCoordinate((long) lo.getBlockX() - 5))
+                && Objects.equals(radius[2], Util.clampCoordinate((long) lo.getBlockX() + 5))
+                && Objects.equals(radius[3], Util.clampCoordinate((long) lo.getBlockY() - 5))
+                && Objects.equals(radius[4], Util.clampCoordinate((long) lo.getBlockY() + 5))
+                && Objects.equals(radius[5], Util.clampCoordinate((long) lo.getBlockZ() - 5))
+                && Objects.equals(radius[6], Util.clampCoordinate((long) lo.getBlockZ() + 5));
+    }
+
     private static boolean canResumeStandardLookup(CommandSender player, StandardLookupRequest request) {
         if (request.origin == StandardLookupRequest.Origin.NEAR) {
-            return player.hasPermission("coreprotect.lookup.near");
+            if (!player.hasPermission("coreprotect.lookup.near")) {
+                return false;
+            }
+            if (request.requiresLookupPermission) {
+                return player.hasPermission("coreprotect.lookup") && hasLookupActionPermissions(player, request.filters.actions);
+            }
+            return request.filters.actions.isEmpty() || hasLookupActionPermissions(player, request.filters.actions);
         }
         String permission = request.origin == StandardLookupRequest.Origin.INSPECT ? "coreprotect.inspect" : "coreprotect.lookup";
         return player.hasPermission(permission) && hasLookupActionPermissions(player, request.filters.actions);
@@ -392,10 +477,15 @@ public class LookupCommand {
         Chat.sendMessage(player, Color.DARK_AQUA + "CoreProtect " + Color.WHITE + "- " + Phrase.build(Phrase.NO_PERMISSION));
     }
 
-    private static boolean handlePagination(CommandSender player, Command command, boolean permission, String[] args) {
-        String argument = args.length > 1 ? args[1].trim() : "";
-        boolean explicitPage = argument.regionMatches(true, 0, PAGE_PREFIX, 0, PAGE_PREFIX.length());
-        if (!args[0].equalsIgnoreCase("page") && !explicitPage && (args.length != 2 || !looksLikePage(argument))) {
+    private static boolean handlePagination(CommandSender player, Command command, String label, boolean permission, String[] args) {
+        List<String> subArgs = args.length > 1 ? Arrays.asList(args).subList(1, args.length) : Collections.emptyList();
+        PageRequest page = PageRequest.fromArgs(subArgs);
+        String commandKey = args[0] == null ? "" : args[0];
+        String argument = args.length > 1 && args[1] != null ? args[1].trim() : "";
+        boolean explicitPage = (args.length == 2 || isPaginationOnlyTokens(subArgs))
+                && argument.regionMatches(true, 0, PAGE_PREFIX, 0, PAGE_PREFIX.length());
+        if (!commandKey.equalsIgnoreCase("page") && !commandKey.equalsIgnoreCase("pg") && !explicitPage && !page.pageOnly
+                && (args.length != 2 || !looksLikePage(argument))) {
             return false;
         }
 
@@ -403,17 +493,39 @@ public class LookupCommand {
             Chat.sendMessage(player, new ChatMessage(Phrase.build(Phrase.NO_PERMISSION)).build());
             return true;
         }
-        PageSelection page = args.length == 2 ? parsePageSelection(explicitPage ? argument.substring(PAGE_PREFIX.length()) : argument) : null;
-        if (page == null) {
-            sendPageUsage(player);
+        if (!page.pageOnly) {
+            sendPageUsage(player, label);
         }
         else if (checkMaintenance(player) && checkLookupThrottle(player)) {
-            resumeLookup(player, command, page);
+            resumeLookup(player, command, label, page, "near".equalsIgnoreCase(commandKey));
+        }
+        return true;
+    }
+
+    private static boolean isPaginationOnlyTokens(List<String> subArgs) {
+        if (subArgs.isEmpty()) {
+            return false;
+        }
+        List<String> merged = CommandArguments.mergeSeparatedValues(subArgs);
+        if (merged.isEmpty()) {
+            return false;
+        }
+        for (String raw : merged) {
+            String lower = raw == null ? "" : raw.trim().toLowerCase(Locale.ROOT);
+            if (lower.isEmpty()) {
+                continue;
+            }
+            if (!lower.startsWith(PAGE_PREFIX) && !lower.startsWith("rows:") && !lower.startsWith("row:") && !lower.startsWith("limit:")) {
+                return false;
+            }
         }
         return true;
     }
 
     private static boolean looksLikePage(String argument) {
+        if (argument.isEmpty()) {
+            return true;
+        }
         int separator = argument.indexOf(':');
         if (separator >= 0 && Character.isDigit(argument.charAt(0))) {
             return true;
@@ -428,63 +540,179 @@ public class LookupCommand {
         return true;
     }
 
-    private static void resumeLookup(CommandSender player, Command command, PageSelection page) {
-        String name = player.getName();
-        Integer type = ConfigHandler.lookupType.get(name);
-        if (type == null) {
-            sendNoSavedLookup(player);
-        }
-        else if (type == LookupSession.STANDARD_LOOKUP) {
-            LookupSession session = ConfigHandler.lookupSessions.get(name);
-            if (session == null) {
+    private static void resumeLookup(CommandSender player, Command command, String label, PageRequest page, boolean suppressInspect) {
+        String name = ConfigHandler.sessionIdentity(player);
+        LookupSessionStore.Session lookupSession = ConfigHandler.resolveLookupSession(name);
+        InspectSessionStore.InspectSession inspectSession = suppressInspect ? null : ConfigHandler.resolveInspectSession(name);
+        if (lookupSession == null && inspectSession == null) {
+            if (page.page <= 0) {
+                sendPageUsage(player, label);
+            }
+            else {
                 sendNoSavedLookup(player);
-                return;
             }
-            if (!canResumeStandardLookup(player, session.request)) {
-                sendNoPermission(player);
-                return;
-            }
-            int rows = pageRows(player, page, session.request.pageSize);
-            if (rows == 0) {
-                return;
-            }
-            if ((long) page.page * rows > Integer.MAX_VALUE) {
-                sendPageUsage(player);
-                return;
-            }
-            startStandardLookup(player, command, session.request.forPage(page.page, rows), session);
+            return;
         }
-        else if (type == 9) {
-            Integer entity = ConfigHandler.lookupEntityInteraction.get(name);
-            if (entity == null) {
+
+        if (inspectSession != null && (lookupSession == null || shouldUseInspect(lookupSession, inspectSession, name))) {
+            int type = inspectSession.type();
+            if (type == 9) {
+                resumeEntityInteractionLookup(player, command, page, name, inspectSession);
+            }
+            else if (type == 1 || type == 2 || type == 3 || type == 7 || type == 8) {
+                resumeBlockLookup(player, command, page, inspectSession, name);
+            }
+            else {
                 sendNoSavedLookup(player);
-                return;
             }
-            if (!requireInspectPermission(player)) {
-                return;
-            }
-            int rows = pageRows(player, page, 7);
-            if (rows > 0) {
-                LookupWorker lookup;
-                synchronized (ConfigHandler.lookupThrottle) {
-                    if (!entity.equals(ConfigHandler.lookupEntityInteraction.get(name))) {
-                        return;
-                    }
-                    lookup = new EntityInteractionLookupThread(player, command, page.page, rows);
-                }
-                lookup.start();
-            }
+            return;
         }
-        else if (type == 1 || type == 2 || type == 3 || type == 7 || type == 8) {
-            resumeBlockLookup(player, command, page, type, name);
+
+        LookupSession session = lookupSession.session();
+        if (!canResumeStandardLookup(player, session.request)) {
+            sendNoPermission(player);
+            return;
         }
-        else {
-            sendNoSavedLookup(player);
+        int targetPage = page.page > 0 ? page.page : Math.max(1, session.request.page);
+        int rows = pageRows(player, page, session.request.pageSize);
+        if (rows == 0) {
+            return;
         }
+        if ((long) targetPage * rows > Integer.MAX_VALUE) {
+            sendPageUsage(player, label);
+            return;
+        }
+        startStandardLookup(player, command, session.request.forPage(targetPage, rows), session);
     }
 
-    private static void resumeBlockLookup(CommandSender player, Command command, PageSelection page, int type, String name) {
-        String history = ConfigHandler.lookupCommand.get(name);
+    private static boolean shouldUseInspect(LookupSessionStore.Session lookupSession, InspectSessionStore.InspectSession inspectSession, String name) {
+        if (inspectSession.updatedAt() > lookupSession.updatedAt()) {
+            return true;
+        }
+        if (inspectSession.updatedAt() < lookupSession.updatedAt()) {
+            return false;
+        }
+        return !Integer.valueOf(LookupSession.STANDARD_LOOKUP).equals(ConfigHandler.lookupType.get(name));
+    }
+
+    private static void resumeEntityInteractionLookup(CommandSender player, Command command, PageRequest page, String name, InspectSessionStore.InspectSession inspectSession) {
+        Integer entity = inspectSession.entitySpawnRowId() != null ? inspectSession.entitySpawnRowId() : ConfigHandler.lookupEntityInteraction.get(name);
+        if (entity == null) {
+            sendNoSavedLookup(player);
+            return;
+        }
+        if (!requireInspectPermission(player)) {
+            return;
+        }
+
+        String history = inspectSession.history() != null ? inspectSession.history() : ConfigHandler.lookupCommand.get(name);
+        String[] data = history != null ? history.split("\\.", -1) : null;
+        int defaultRows = 0;
+        if (data != null && data.length == 6 && "9".equals(data[4])) {
+            defaultRows = parsePositiveInt(data[5]);
+        }
+        if (defaultRows <= 0) {
+            defaultRows = fallbackEntityInteractionRows(player, data);
+        }
+
+        int rows = pageRows(player, page, defaultRows);
+        if (rows <= 0) {
+            return;
+        }
+        int savedPage = inspectSession.page() > 0 ? inspectSession.page() : ConfigHandler.lookupPage.getOrDefault(name, 1);
+        int targetPage = page.page > 0 ? page.page : Math.max(1, savedPage);
+        long inspectGeneration = ConfigHandler.inspectSessionStore().generation();
+        boolean fromStore = ConfigHandler.inspectSessionStore().get(name) == inspectSession;
+
+        LookupWorker lookup;
+        synchronized (ConfigHandler.lookupThrottle) {
+            if (inspectGeneration != ConfigHandler.inspectSessionStore().generation()) {
+                return;
+            }
+            if (fromStore) {
+                if (ConfigHandler.inspectSessionStore().get(name) != inspectSession) {
+                    return;
+                }
+            }
+            else if (!entity.equals(ConfigHandler.lookupEntityInteraction.get(name))
+                    || !Objects.equals(history, ConfigHandler.lookupCommand.get(name))) {
+                return;
+            }
+            String updatedHistory;
+            if (data != null && data.length == 6 && "9".equals(data[4])) {
+                data[5] = Integer.toString(rows);
+                updatedHistory = String.join(".", data);
+            }
+            else {
+                updatedHistory = "0.0.0.0.9." + rows;
+            }
+            InspectSessionStore.InspectSession updatedInspect = inspectSession.withPageAndRows(targetPage, rows, updatedHistory, ConfigHandler.nextSessionTimestamp());
+            if (fromStore) {
+                if (!ConfigHandler.inspectSessionStore().replaceIfCurrent(inspectGeneration, name, inspectSession, updatedInspect)) {
+                    return;
+                }
+            }
+            else if (!ConfigHandler.inspectSessionStore().putIfCurrent(inspectGeneration, name, updatedInspect)) {
+                return;
+            }
+            ConfigHandler.lookupType.put(name, 9);
+            ConfigHandler.lookupPage.put(name, targetPage);
+            ConfigHandler.lookupCommand.put(name, updatedHistory);
+            ConfigHandler.lookupEntityInteraction.put(name, entity);
+            lookup = new EntityInteractionLookupThread(player, command, targetPage, rows);
+        }
+        lookup.start();
+    }
+
+    private static int fallbackEntityInteractionRows(CommandSender player, String[] data) {
+        int rows = 0;
+        if (data != null && data.length >= 4) {
+            int wid = parsePositiveInt(data[3]);
+            if (wid > 0) {
+                String worldName = WorldUtils.getWorldName(wid);
+                if (worldName != null && !worldName.isEmpty()) {
+                    rows = lookupRowsForWorldName(worldName);
+                }
+            }
+        }
+        if (rows <= 0) {
+            rows = Config.lookupRows(player instanceof Player ? ((Player) player).getWorld() : null);
+        }
+        return rows > 0 ? rows : Config.DEFAULT_LOOKUP_ROWS;
+    }
+
+    private static int defaultLookupRows(CommandSender player, Location lo, String worldFilterName, int argWid, String pendingWorldName) {
+        int rows;
+        if (pendingWorldName == null && lo != null && lo.getWorld() != null && (worldFilterName == null || worldFilterName.isEmpty())) {
+            rows = Config.lookupRows(lo.getWorld());
+        }
+        else if (worldFilterName != null && !worldFilterName.isEmpty()) {
+            String resolvedWorldName = argWid > 0 ? WorldUtils.getWorldName(argWid) : null;
+            if (resolvedWorldName == null || resolvedWorldName.isEmpty()) {
+                resolvedWorldName = pendingWorldName != null ? pendingWorldName : worldFilterName;
+            }
+            rows = lookupRowsForWorldName(resolvedWorldName);
+        }
+        else {
+            rows = Config.lookupRows(player instanceof Player ? ((Player) player).getWorld() : null);
+        }
+        return rows > 0 ? rows : Config.DEFAULT_LOOKUP_ROWS;
+    }
+
+    private static int lookupRowsForWorldName(String worldName) {
+        if (worldName == null || worldName.isEmpty()) {
+            return Config.lookupRows((World) null);
+        }
+        World targetWorld = Bukkit.getServer() != null ? Bukkit.getServer().getWorld(worldName) : null;
+        if (targetWorld != null) {
+            return Config.lookupRows(targetWorld);
+        }
+        return Config.lookupRows(Config.getConfig(worldName));
+    }
+
+    private static void resumeBlockLookup(CommandSender player, Command command, PageRequest page, InspectSessionStore.InspectSession inspectSession, String name) {
+        int type = inspectSession.type();
+        String history = inspectSession.history() != null ? inspectSession.history() : ConfigHandler.lookupCommand.get(name);
         if (history == null) {
             sendNoSavedLookup(player);
             return;
@@ -509,6 +737,8 @@ public class LookupCommand {
             if (rows == 0) {
                 return;
             }
+            int savedPage = inspectSession.page() > 0 ? inspectSession.page() : ConfigHandler.lookupPage.getOrDefault(name, 1);
+            int targetPage = page.page > 0 ? page.page : Math.max(1, savedPage);
 
             World world = Bukkit.getServer().getWorld(worldName);
             if (world == null) {
@@ -519,23 +749,48 @@ public class LookupCommand {
             Supplier<LookupWorker> worker;
             if (type == 1) {
                 Location location = containerHistoryLocation(world, x, y, z, data);
-                worker = () -> new ChestTransactionLookupThread(player, command, location, page.page, rows);
+                worker = () -> new ChestTransactionLookupThread(player, command, location, targetPage, rows);
             }
             else {
                 Integer entitySpawnRowId = type == 2 && data.length > 6 ? Integer.valueOf(data[6]) : null;
                 Block block = world.getBlockAt(x, y, z);
                 BlockState blockState = block.getState();
-                worker = () -> new BlockLookupThread(player, command, block, blockState, page.page, rows, type, entitySpawnRowId);
+                worker = () -> new BlockLookupThread(player, command, block, blockState, targetPage, rows, type, entitySpawnRowId);
             }
 
+            long inspectGeneration = ConfigHandler.inspectSessionStore().generation();
+            boolean fromStore = ConfigHandler.inspectSessionStore().get(name) == inspectSession;
             LookupWorker lookup;
             synchronized (ConfigHandler.lookupThrottle) {
-                if (!history.equals(ConfigHandler.lookupCommand.get(name))) {
+                if (inspectGeneration != ConfigHandler.inspectSessionStore().generation()) {
                     return;
                 }
-                lookup = worker.get();
+                if (fromStore) {
+                    if (ConfigHandler.inspectSessionStore().get(name) != inspectSession) {
+                        return;
+                    }
+                }
+                else if (!history.equals(ConfigHandler.lookupCommand.get(name))) {
+                    return;
+                }
                 data[rowIndex] = Integer.toString(rows);
-                ConfigHandler.lookupCommand.put(name, String.join(".", data));
+                String updatedHistory = String.join(".", data);
+                InspectSessionStore.InspectSession updatedInspect = inspectSession.withPageAndRows(targetPage, rows, updatedHistory, ConfigHandler.nextSessionTimestamp());
+                if (fromStore) {
+                    if (!ConfigHandler.inspectSessionStore().replaceIfCurrent(inspectGeneration, name, inspectSession, updatedInspect)) {
+                        return;
+                    }
+                }
+                else if (!ConfigHandler.inspectSessionStore().putIfCurrent(inspectGeneration, name, updatedInspect)) {
+                    return;
+                }
+                ConfigHandler.lookupType.put(name, type);
+                ConfigHandler.lookupPage.put(name, targetPage);
+                ConfigHandler.lookupCommand.put(name, updatedHistory);
+                if (type == 1 && inspectSession.entitySpawnRowId() != null) {
+                    ConfigHandler.lookupEntityContainer.put(name, inspectSession.entitySpawnRowId());
+                }
+                lookup = worker.get();
             }
             lookup.start();
         }
@@ -553,47 +808,58 @@ public class LookupCommand {
             Chat.sendMessage(player, Color.DARK_AQUA + "CoreProtect " + Color.WHITE + "- " + Phrase.build(Phrase.PURGE_IN_PROGRESS));
             return false;
         }
+        if (!CoreProtectRuntime.checkCommandReadiness(player, false)) {
+            return false;
+        }
         return true;
     }
 
     private static boolean checkLookupThrottle(CommandSender player) {
-        Object[] throttle = ConfigHandler.lookupThrottle.get(player.getName());
-        if (throttle != null && ((boolean) throttle[0] || System.currentTimeMillis() - (long) throttle[1] < 50)) {
-            Chat.sendMessage(player, Color.DARK_AQUA + "CoreProtect " + Color.WHITE + "- " + Phrase.build(Phrase.DATABASE_BUSY));
+        if (CommandThrottle.isThrottled(player, CommandThrottle.LOOKUP_COMMAND_MILLIS)) {
+            Chat.sendMessage(player, Color.DARK_AQUA + "CoreProtect " + Color.WHITE + "- " + Phrase.build(Phrase.COMMAND_THROTTLED));
             return false;
         }
         return true;
     }
 
-    private static void sendPageUsage(CommandSender player) {
-        Chat.sendMessage(player, Color.DARK_AQUA + "CoreProtect " + Color.WHITE + "- " + Phrase.build(Phrase.MISSING_PARAMETERS, Color.WHITE, "/co page <page>"));
+    private static void sendPageUsage(CommandSender player, String label) {
+        Chat.sendMessage(player, Color.DARK_AQUA + "CoreProtect " + Color.WHITE + "- " + Phrase.build(Phrase.MISSING_PARAMETERS, Color.WHITE, "/" + label + " page <page>"));
+    }
+
+    private static String resolveLabel(String label, Command command) {
+        if (label != null && !label.trim().isEmpty()) {
+            return label.trim();
+        }
+        if (command != null && command.getName() != null && !command.getName().trim().isEmpty()) {
+            return command.getName().trim();
+        }
+        return "co";
     }
 
     private static void sendNoSavedLookup(CommandSender player) {
-        Chat.sendMessage(player, Color.DARK_AQUA + "CoreProtect " + Color.WHITE + "- " + Phrase.build(Phrase.NO_RESULTS));
+        Chat.sendMessage(player, Color.DARK_AQUA + "CoreProtect " + Color.WHITE + "- " + Phrase.build(Phrase.LOOKUP_PREVIOUS_MISSING));
     }
 
     static boolean hasContainerHistory(String name) {
-        Integer type = ConfigHandler.lookupType.get(name);
-        if (type == null) {
-            return false;
-        }
-        if (type == 1) {
-            return true;
-        }
-        LookupSession session = ConfigHandler.lookupSessions.get(name);
-        return type == LookupSession.STANDARD_LOOKUP && session != null && session.request.filters.users.contains("#container");
+        LookupSessionStore.Session lookupSession = ConfigHandler.resolveLookupSession(name);
+        InspectSessionStore.InspectSession inspectSession = ConfigHandler.resolveInspectSession(name);
+        boolean lookupHasContainer = lookupSession != null && lookupSession.targetsContainer();
+        boolean inspectHasContainer = inspectSession != null && inspectSession.type() == 1;
+        return lookupHasContainer || inspectHasContainer;
     }
 
     static StandardLookupRequest.Scope containerScope(String name) {
-        if (!hasContainerHistory(name)) {
+        LookupSessionStore.Session lookupSession = ConfigHandler.resolveLookupSession(name);
+        InspectSessionStore.InspectSession inspectSession = ConfigHandler.resolveInspectSession(name);
+        boolean lookupHasContainer = lookupSession != null && lookupSession.targetsContainer();
+        boolean inspectHasContainer = inspectSession != null && inspectSession.type() == 1;
+        if (!lookupHasContainer && !inspectHasContainer) {
             return null;
         }
-        LookupSession session = ConfigHandler.lookupSessions.get(name);
-        if (Integer.valueOf(LookupSession.STANDARD_LOOKUP).equals(ConfigHandler.lookupType.get(name))) {
-            return session == null ? null : session.request.scope;
+        if (lookupHasContainer && (!inspectHasContainer || lookupSession.updatedAt() > inspectSession.updatedAt())) {
+            return lookupSession.request().scope;
         }
-        String input = ConfigHandler.lookupCommand.get(name);
+        String input = inspectSession.history() != null ? inspectSession.history() : ConfigHandler.lookupCommand.get(name);
         if (input == null) {
             return null;
         }
@@ -606,6 +872,23 @@ public class LookupCommand {
         int z = Integer.parseInt(coordinates[2]);
         Location location = containerHistoryLocation(null, x, y, z, coordinates);
         return new StandardLookupRequest.Scope(location, x, y, z, Integer.parseInt(coordinates[3]), 0, null, 0, 0, null);
+    }
+
+    public static Integer resolveContainerEntityId(String name) {
+        if (name == null || name.isEmpty()) {
+            return null;
+        }
+        LookupSessionStore.Session lookupSession = ConfigHandler.resolveLookupSession(name);
+        InspectSessionStore.InspectSession inspectSession = ConfigHandler.resolveInspectSession(name);
+        boolean lookupHasContainer = lookupSession != null && lookupSession.targetsContainer();
+        boolean inspectHasContainer = inspectSession != null && inspectSession.type() == 1;
+        if (lookupHasContainer && (!inspectHasContainer || lookupSession.updatedAt() > inspectSession.updatedAt())) {
+            return lookupSession.entityContainerId();
+        }
+        if (inspectHasContainer) {
+            return inspectSession.entitySpawnRowId();
+        }
+        return ConfigHandler.lookupEntityContainer.get(name);
     }
 
     private static Location containerHistoryLocation(World world, int x, int y, int z, String[] coordinates) {
@@ -643,13 +926,6 @@ public class LookupCommand {
         return true;
     }
 
-    private static PageSelection parsePageSelection(String input) {
-        int separator = input.indexOf(':');
-        int page = parsePositiveInt(separator < 0 ? input : input.substring(0, separator));
-        int rows = separator < 0 ? 0 : parsePositiveInt(input.substring(separator + 1));
-        return page == 0 || (separator >= 0 && rows == 0) ? null : new PageSelection(page, rows);
-    }
-
     static int parsePositiveInt(String input) {
         if (!isAsciiDigits(input)) {
             return 0;
@@ -666,22 +942,12 @@ public class LookupCommand {
         return Math.min(rows, player instanceof ConsoleCommandSender ? 1000 : 100);
     }
 
-    private static int pageRows(CommandSender player, PageSelection page, int defaultRows) {
+    private static int pageRows(CommandSender player, PageRequest page, int defaultRows) {
         int rows = limitRows(player, page.rows > 0 ? page.rows : defaultRows);
         if (rows <= 0) {
             sendNoSavedLookup(player);
             return 0;
         }
         return rows;
-    }
-
-    private static final class PageSelection {
-        private final int page;
-        private final int rows;
-
-        private PageSelection(int page, int rows) {
-            this.page = page;
-            this.rows = rows;
-        }
     }
 }

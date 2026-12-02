@@ -12,12 +12,13 @@ import net.coreprotect.utility.Color;
 
 public class HelpCommand {
     protected static void runCommand(CommandSender player, boolean permission, String label, String[] args) {
-        int resultc = args.length;
-        String root = "/" + label;
+        int resultc = args == null ? 0 : args.length;
+        String safeLabel = (label == null || label.trim().isEmpty()) ? "co" : label.trim();
+        String root = "/" + safeLabel;
         if (permission) {
             if (resultc > 1) {
-                String helpcommand_original = args[1];
-                String helpcommand = args[1].toLowerCase(Locale.ROOT);
+                String helpcommand_original = args[1] == null ? "" : args[1];
+                String helpcommand = helpcommand_original.toLowerCase(Locale.ROOT);
                 helpcommand = helpcommand.replaceAll("[^a-zA-Z]", "");
                 Chat.sendMessage(player, Color.WHITE + "----- " + Color.DARK_AQUA + Phrase.build(Phrase.HELP_HEADER, "CoreProtect") + Color.WHITE + " -----");
                 if (helpcommand.equals("help")) {
@@ -47,7 +48,7 @@ public class HelpCommand {
                     Chat.sendMessage(player, Color.DARK_AQUA + root + " lookup <page[:rows]> " + Color.WHITE + "- " + Phrase.build(Phrase.HELP_LOOKUP_2));
                     Chat.sendMessage(player, Color.GREY + Color.ITALIC + Phrase.build(Phrase.HELP_PARAMETER, root + " help params"));
                 }
-                else if (helpcommand.equals("page")) {
+                else if (helpcommand.equals("page") || helpcommand.equals("pg")) {
                     Chat.sendMessage(player, Color.DARK_AQUA + root + " page <page[:rows]> " + Color.WHITE + "- " + Phrase.build(Phrase.HELP_LOOKUP_2));
                 }
                 else if (helpcommand.equals("near")) {
@@ -97,13 +98,13 @@ public class HelpCommand {
                 else if (helpcommand.equals("i") || helpcommand.equals("include") || helpcommand.equals("iinclude") || helpcommand.equals("b") || helpcommand.equals("block") || helpcommand.equals("blocks") || helpcommand.equals("bblock") || helpcommand.equals("bblocks")) {
                     Chat.sendMessage(player, Color.DARK_AQUA + root + " lookup i:<include> " + Color.WHITE + "- " + Phrase.build(Phrase.HELP_INCLUDE_1));
                     Chat.sendMessage(player, Color.GREY + Color.ITALIC + Phrase.build(Phrase.HELP_INCLUDE_2));
-                    Chat.sendMessage(player, Color.GREY + Color.ITALIC + Phrase.build(Phrase.LINK_WIKI_BLOCK, "https://coreprotect.net/wiki-blocks"));
-                    Chat.sendMessage(player, Color.GREY + Color.ITALIC + Phrase.build(Phrase.LINK_WIKI_ENTITY, "https://coreprotect.net/wiki-entities"));
+                    Chat.sendLink(player, Color.GREY + Color.ITALIC, Phrase.LINK_WIKI_BLOCK, null, "https://coreprotect.net/wiki-blocks", "https://coreprotect.net/wiki-blocks");
+                    Chat.sendLink(player, Color.GREY + Color.ITALIC, Phrase.LINK_WIKI_ENTITY, null, "https://coreprotect.net/wiki-entities", "https://coreprotect.net/wiki-entities");
                 }
                 else if (helpcommand.equals("e") || helpcommand.equals("exclude") || helpcommand.equals("eexclude")) {
                     Chat.sendMessage(player, Color.DARK_AQUA + root + " lookup e:<exclude> " + Color.WHITE + "- " + Phrase.build(Phrase.HELP_EXCLUDE_1));
                     Chat.sendMessage(player, Color.GREY + Color.ITALIC + Phrase.build(Phrase.HELP_EXCLUDE_2));
-                    Chat.sendMessage(player, Color.GREY + Color.ITALIC + Phrase.build(Phrase.LINK_WIKI_BLOCK, "https://coreprotect.net/wiki-blocks"));
+                    Chat.sendLink(player, Color.GREY + Color.ITALIC, Phrase.LINK_WIKI_BLOCK, null, "https://coreprotect.net/wiki-blocks", "https://coreprotect.net/wiki-blocks");
                 }
                 else {
                     Chat.sendMessage(player, Color.WHITE + Phrase.build(Phrase.HELP_NO_INFO, Color.WHITE, root + " help " + helpcommand_original));

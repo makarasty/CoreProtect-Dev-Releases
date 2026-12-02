@@ -7,17 +7,22 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.sql.Types;
 import java.util.ArrayList;
+import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.duckdb.DuckDBAppender;
 import org.duckdb.DuckDBConnection;
 
 import net.coreprotect.config.ConfigHandler;
+import net.coreprotect.config.ConfigHandler.ActiveMappingTransaction;
+import net.coreprotect.config.ConfigHandler.StagedMappingEntry;
+import net.coreprotect.consumer.process.Process;
 import net.coreprotect.database.statement.EntitySpawnStatement;
 import net.coreprotect.database.statement.UserStatement;
 import net.coreprotect.database.statement.UserStatement.Identity;
@@ -46,6 +51,12 @@ public final class RelationalConsumerWriteBatch implements ConsumerWriteBatch {
 
     private final Connection connection;
     private final DatabaseType databaseType;
+    private final RelationalDatabaseLock relationalLock;
+    private final DatabaseMappingCache mappingCache;
+    private final boolean managesConfigHandlerCache;
+    private final DatabaseMappingCache.TransactionStaging mappingStaging;
+    private final List<StagedMappingEntry> stagedReferences = new ArrayList<>();
+    private final EnumMap<ReferenceKind, Integer> stagedMaxima = new EnumMap<>(ReferenceKind.class);
     private final Statement transactionStatement;
     private final PreparedStatement[] batchStatements = new PreparedStatement[16];
     private final int[] pendingBatchCounts = new int[batchStatements.length];
@@ -71,32 +82,71 @@ public final class RelationalConsumerWriteBatch implements ConsumerWriteBatch {
     private int duckDBBlockIdReservationSize = INITIAL_DUCKDB_BLOCK_ID_RESERVATION;
     private DuckDBSpatialIndex.Transaction duckDBSpatialIndex;
     private EntitySpawnStatement.Updates entitySpawnUpdates;
+    private ActiveMappingTransaction activeMappingTransaction;
+    private RelationalDatabaseLock.LeaseScope leaseScope;
     private SQLException batchFailure;
+    private Throwable deferredFlushFailure;
     private boolean commitAttempted;
+    private boolean commitDefinitelyRejected;
     private Throwable commitFailure;
 
     public RelationalConsumerWriteBatch(Connection connection, DatabaseType databaseType) throws SQLException {
+        this(connection, databaseType, null, ConfigHandler.mappingCache());
+    }
+
+    RelationalConsumerWriteBatch(Connection connection, DatabaseType databaseType, RelationalDatabaseLock relationalLock) throws SQLException {
+        this(connection, databaseType, relationalLock, ConfigHandler.mappingCache());
+    }
+
+    RelationalConsumerWriteBatch(Connection connection, DatabaseType databaseType, RelationalDatabaseLock relationalLock, DatabaseMappingCache mappingCache) throws SQLException {
         this.connection = Objects.requireNonNull(connection, "connection");
         this.databaseType = Objects.requireNonNull(databaseType, "databaseType");
+        this.relationalLock = relationalLock;
+        this.mappingCache = Objects.requireNonNull(mappingCache, "mappingCache");
+        this.managesConfigHandlerCache = this.mappingCache == ConfigHandler.mappingCache();
+        this.mappingStaging = this.mappingCache.beginTransaction();
         transactionStatement = connection.createStatement();
     }
 
     @Override
     public void begin() throws Exception {
+        clearMappingTransactionState(false);
         clearProcessedEntityRemovals();
         commitAttempted = false;
-        if (databaseType.isDuckDB()) {
-            duckDBSpatialIndex = DuckDBSpatialIndex.begin(connection, ConfigHandler.prefix);
+        commitDefinitelyRejected = false;
+        commitFailure = null;
+        deferredFlushFailure = null;
+        if (relationalLock != null && (databaseType.isSQLite() || relationalLock.isPooledConnection())) {
+            leaseScope = relationalLock.tryBeginInProcessWork();
         }
-        Database.beginTransaction(transactionStatement, databaseType);
+        boolean transactionStarted = false;
+        try {
+            if (databaseType.isDuckDB()) {
+                duckDBSpatialIndex = DuckDBSpatialIndex.begin(connection, ConfigHandler.prefix);
+            }
+            Database.beginTransaction(transactionStatement, databaseType);
+            if (managesConfigHandlerCache) {
+                activeMappingTransaction = ConfigHandler.pushMappingTransaction(
+                        this, mappingStaging, connection, databaseType, stagedReferences, stagedMaxima);
+            }
+            transactionStarted = true;
+        }
+        finally {
+            if (!transactionStarted) {
+                closeLeaseScope(null);
+            }
+        }
     }
 
     @Override
     public boolean commit() throws Exception {
         clearProcessedEntityRemovals();
         commitAttempted = false;
+        commitDefinitelyRejected = false;
         commitFailure = null;
+        deferredFlushFailure = null;
         boolean writesCommitted = false;
+        boolean transactionEnded = false;
         try {
             finishDuckDBBlockAppender();
             if (batchFailure != null) {
@@ -112,22 +162,50 @@ public final class RelationalConsumerWriteBatch implements ConsumerWriteBatch {
                 }
             }
             boolean rollbackOnly = Database.isTransactionRollbackOnly();
-            boolean committed = Database.commitTransactionChecked(transactionStatement, databaseType, () -> commitAttempted = true);
+            long committedLeaseTime = 0L;
+            if (relationalLock != null && (databaseType.isSQLite() || relationalLock.isPooledConnection())) {
+                committedLeaseTime = relationalLock.prepareCommitRenewal(connection);
+            }
+            else if (relationalLock != null) {
+                relationalLock.requireCurrent();
+            }
+            AtomicReference<Exception> commitException = new AtomicReference<>();
+            boolean committed = Database.commitTransactionChecked(
+                    transactionStatement, databaseType, () -> commitAttempted = true, commitException);
             if (!committed) {
+                commitFailure = commitException.get();
+                if (!commitAttempted || (databaseType.isSQLite() && Process.isSqliteBusy(commitFailure))) {
+                    commitDefinitelyRejected = true;
+                }
                 boolean rolledBack = !rollbackOnly && Database.rollbackTransaction(transactionStatement, databaseType);
+                transactionEnded = rollbackOnly || rolledBack;
                 if (commitAttempted || !rolledBack) {
                     abandonDuckDBSpatialIndex();
                 }
                 else {
                     duckDBSpatialIndex = null;
                 }
-                return acknowledgedRollback && rolledBack;
+                boolean outcome = acknowledgedRollback && rolledBack;
+                if (!outcome && commitFailure == null) {
+                    commitFailure = new SQLException(rollbackOnly
+                            ? "Database transaction marked rollback-only"
+                            : "Database transaction commit failed");
+                }
+                return outcome;
             }
+            transactionEnded = true;
             if (acknowledgedRollback) {
                 duckDBSpatialIndex = null;
                 return true;
             }
             writesCommitted = true;
+            if (committedLeaseTime > 0L) {
+                relationalLock.completeCommitRenewal(committedLeaseTime);
+            }
+            if (managesConfigHandlerCache) {
+                ConfigHandler.publishStagedReferences(stagedReferences, stagedMaxima);
+            }
+            mappingStaging.commit();
             publishUserCacheUpdates();
             if (duckDBSpatialIndex != null) {
                 duckDBSpatialIndex.publish();
@@ -136,9 +214,18 @@ public final class RelationalConsumerWriteBatch implements ConsumerWriteBatch {
             return true;
         }
         catch (Exception exception) {
+            if (exception instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+            }
             commitFailure = exception;
-            Database.reportDatabaseFailure(exception);
+            if (!commitAttempted || (databaseType.isSQLite() && Process.isSqliteBusy(exception))) {
+                commitDefinitelyRejected = true;
+            }
+            if (!(databaseType.isSQLite() && Process.isSqliteBusy(exception) && Process.isConsumerWriteFailurePropagationActive())) {
+                Database.reportDatabaseFailure(exception);
+            }
             boolean rolledBack = Database.rollbackTransaction(transactionStatement, databaseType);
+            transactionEnded = rolledBack;
             if (commitAttempted || !rolledBack) {
                 abandonDuckDBSpatialIndex();
             }
@@ -148,10 +235,13 @@ public final class RelationalConsumerWriteBatch implements ConsumerWriteBatch {
             return false;
         }
         finally {
+            deferredFlushFailure = null;
+            clearMappingTransactionState(writesCommitted);
             clearUserCacheUpdates();
             if (!writesCommitted) {
                 clearPendingBatches();
             }
+            closeLeaseScope(transactionEnded ? connection : null);
         }
     }
 
@@ -161,21 +251,38 @@ public final class RelationalConsumerWriteBatch implements ConsumerWriteBatch {
     }
 
     @Override
+    public boolean wasCommitDefinitelyRejected() {
+        return commitDefinitelyRejected;
+    }
+
+    @Override
     public Throwable getCommitFailure() {
         return commitFailure;
     }
 
     @Override
+    public Throwable getDeferredFlushFailure() {
+        return deferredFlushFailure;
+    }
+
+    @Override
     public void rollback() {
         clearProcessedEntityRemovals();
+        boolean rolledBack = false;
         try {
-            try {
-                finishDuckDBBlockAppender();
+            if (deferredFlushFailure != null) {
+                closeDuckDBBlockAppenderQuietly();
             }
-            catch (Exception exception) {
-                Database.reportDatabaseFailure(exception);
+            else {
+                try {
+                    finishDuckDBBlockAppender();
+                }
+                catch (Exception exception) {
+                    Database.reportDatabaseFailure(exception);
+                }
             }
-            if (Database.rollbackTransaction(transactionStatement, databaseType)) {
+            rolledBack = Database.rollbackTransaction(transactionStatement, databaseType);
+            if (rolledBack) {
                 duckDBSpatialIndex = null;
             }
             else {
@@ -183,8 +290,19 @@ public final class RelationalConsumerWriteBatch implements ConsumerWriteBatch {
             }
         }
         finally {
+            deferredFlushFailure = null;
+            clearMappingTransactionState(false);
             clearUserCacheUpdates();
             clearPendingBatches();
+            closeLeaseScope(rolledBack ? connection : null);
+        }
+    }
+
+    private void closeLeaseScope(Connection idleConnection) {
+        RelationalDatabaseLock.LeaseScope scope = leaseScope;
+        leaseScope = null;
+        if (scope != null) {
+            scope.close(idleConnection);
         }
     }
 
@@ -197,11 +315,42 @@ public final class RelationalConsumerWriteBatch implements ConsumerWriteBatch {
 
     @Override
     public void executeAtomically(String name, Database.SavepointOperation operation) throws Exception {
+        if (!databaseType.isDuckDB() && !Database.isTransactionRollbackOnly()) {
+            if (batchFailure != null) {
+                throw batchFailure;
+            }
+            try {
+                for (int index = 0; index < batchStatements.length; index++) {
+                    flushPendingBatch(index);
+                }
+            }
+            catch (SQLException exception) {
+                batchFailure = exception;
+                throw exception;
+            }
+        }
         int previousUpdateCount = userCacheUpdates.size();
+        int previousMappingMark = mappingStaging.mark();
+        int previousStagedReferenceCount = stagedReferences.size();
+        EnumMap<ReferenceKind, Integer> previousStagedMaxima = new EnumMap<>(stagedMaxima);
         try {
             Database.executeSavepoint(transactionStatement, name, operation);
         }
         catch (Exception exception) {
+            if (!databaseType.isDuckDB() && !Database.isTransactionRollbackOnly()) {
+                clearPendingBatches();
+            }
+            mappingStaging.rollbackTo(previousMappingMark);
+            if (previousStagedReferenceCount < stagedReferences.size()) {
+                stagedReferences.subList(previousStagedReferenceCount, stagedReferences.size()).clear();
+            }
+            if (activeMappingTransaction != null) {
+                ConfigHandler.rollbackMappingSavepoint(activeMappingTransaction, previousStagedMaxima, stagedMaxima);
+            }
+            else {
+                stagedMaxima.clear();
+                stagedMaxima.putAll(previousStagedMaxima);
+            }
             if (previousUpdateCount != userCacheUpdates.size()) {
                 userCacheUpdates.subList(previousUpdateCount, userCacheUpdates.size()).clear();
                 pendingUsersByName.clear();
@@ -322,27 +471,94 @@ public final class RelationalConsumerWriteBatch implements ConsumerWriteBatch {
         PreparedStatement statement = databaseLockStatement();
         statement.setInt(1, status);
         statement.setInt(2, time);
+        statement.setInt(3, Database.DATABASE_LOCK_MIGRATION_INCOMPLETE);
         statement.executeUpdate();
     }
 
     @Override
     public void addReference(ReferenceKind kind, int batchCount, int id, String value) throws Exception {
+        if (batchFailure != null) {
+            throw batchFailure;
+        }
+        Objects.requireNonNull(kind, "kind");
+        Objects.requireNonNull(value, "value");
         switch (kind) {
             case ART:
                 addReference(Database.ART, ART_BATCH, id, value);
+                stageMappingEntry(kind, id, value);
                 break;
             case BLOCK_DATA:
-                addReference(Database.BLOCKDATA, BLOCK_DATA_BATCH, id, value);
+                flushDuckDBBlockAppenderIfNeeded();
+                String dataHash = DatabaseMappingCache.sha256Hex(value);
+                int resolvedId = Database.resolveOrInsertBlockDataId(
+                        connection, databaseType, ConfigHandler.prefix, value, true, () -> id);
+                mappingStaging.putData(ConfigHandler.prefix, "blockdata_map", dataHash, resolvedId, value);
+                recordStagedReference(ReferenceKind.BLOCK_DATA, resolvedId, value, resolvedId != id);
                 break;
             case ENTITY:
                 addReference(Database.ENTITY_MAP, ENTITY_MAP_BATCH, id, value);
+                stageMappingEntry(kind, id, value);
                 break;
             case MATERIAL:
                 addReference(Database.MATERIAL, MATERIAL_BATCH, id, value);
+                stageMappingEntry(kind, id, value);
                 break;
             case WORLD:
                 addReference(Database.WORLD, WORLD_BATCH, id, value);
+                stageMappingEntry(kind, id, value);
                 break;
+            default:
+                throw new IllegalArgumentException("Unsupported reference kind " + kind);
+        }
+    }
+
+    public void flushDuckDBBlockAppenderIfNeeded() throws SQLException {
+        if (databaseType.isDuckDB()) {
+            flushDuckDBBlockAppender();
+        }
+    }
+
+    private void stageMappingEntry(ReferenceKind kind, int id, String value) {
+        mappingStaging.put(ConfigHandler.prefix, referenceTable(kind), value, id);
+        recordStagedReference(kind, id, value);
+    }
+
+    private void recordStagedReference(ReferenceKind kind, int id, String value) {
+        recordStagedReference(kind, id, value, false);
+    }
+
+    private void recordStagedReference(ReferenceKind kind, int id, String value, boolean reconciled) {
+        stagedReferences.add(new StagedMappingEntry(kind, id, value, reconciled));
+        if (id > 0) {
+            stagedMaxima.merge(kind, id, Math::max);
+        }
+    }
+
+    private void clearMappingTransactionState(boolean committed) {
+        ActiveMappingTransaction currentTx = activeMappingTransaction;
+        activeMappingTransaction = null;
+        if (currentTx != null) {
+            ConfigHandler.popMappingTransaction(currentTx, committed);
+        }
+        if (!committed) {
+            mappingStaging.rollback();
+        }
+        stagedReferences.clear();
+        stagedMaxima.clear();
+    }
+
+    private static String referenceTable(ReferenceKind kind) {
+        switch (kind) {
+            case ART:
+                return "art_map";
+            case BLOCK_DATA:
+                return "blockdata_map";
+            case ENTITY:
+                return "entity_map";
+            case MATERIAL:
+                return "material_map";
+            case WORLD:
+                return "world";
             default:
                 throw new IllegalArgumentException("Unsupported reference kind " + kind);
         }
@@ -660,12 +876,19 @@ public final class RelationalConsumerWriteBatch implements ConsumerWriteBatch {
 
     @Override
     public void close() throws Exception {
+        clearMappingTransactionState(false);
         Exception failure = null;
+        try {
+            closeLeaseScope(null);
+        }
+        catch (Exception exception) {
+            failure = exception;
+        }
         try {
             finishDuckDBBlockAppender();
         }
         catch (Exception exception) {
-            failure = exception;
+            failure = addFailure(failure, exception);
         }
         if (entitySpawnUpdates != null) {
             try {
@@ -737,7 +960,7 @@ public final class RelationalConsumerWriteBatch implements ConsumerWriteBatch {
 
     private PreparedStatement databaseLockStatement() throws SQLException {
         if (databaseLockStatement == null) {
-            databaseLockStatement = own(connection.prepareStatement("UPDATE " + ConfigHandler.prefix + "database_lock SET status=?,time=? WHERE rowid=1"));
+            databaseLockStatement = own(connection.prepareStatement("UPDATE " + ConfigHandler.prefix + "database_lock SET status=?,time=? WHERE rowid=1 AND status<>?"));
         }
         return databaseLockStatement;
     }
@@ -749,21 +972,27 @@ public final class RelationalConsumerWriteBatch implements ConsumerWriteBatch {
             duckDBBlockAppender = duckDBConnection.createAppender(DuckDBConnection.DEFAULT_SCHEMA, ConfigHandler.prefix + "block");
         }
 
-        duckDBBlockAppender.beginRow()
-                .append(rowId)
-                .append(time)
-                .append(userId)
-                .append(worldId)
-                .append(x)
-                .append(y)
-                .append(z)
-                .append(type)
-                .append(data);
-        appendNullable(duckDBBlockAppender, meta);
-        appendNullable(duckDBBlockAppender, blockData);
-        duckDBBlockAppender.append((byte) action)
-                .append((byte) rolledBack)
-                .endRow();
+        try {
+            duckDBBlockAppender.beginRow()
+                    .append(rowId)
+                    .append(time)
+                    .append(userId)
+                    .append(worldId)
+                    .append(x)
+                    .append(y)
+                    .append(z)
+                    .append(type)
+                    .append(data);
+            appendNullable(duckDBBlockAppender, meta);
+            appendNullable(duckDBBlockAppender, blockData);
+            duckDBBlockAppender.append((byte) action)
+                    .append((byte) rolledBack)
+                    .endRow();
+        }
+        catch (SQLException exception) {
+            deferredFlushFailure = exception;
+            throw exception;
+        }
         trackDuckDBBlock(rowId, worldId, x, z);
     }
 
@@ -818,7 +1047,27 @@ public final class RelationalConsumerWriteBatch implements ConsumerWriteBatch {
 
     private void flushDuckDBBlockAppender() throws SQLException {
         if (duckDBBlockAppender != null) {
-            duckDBBlockAppender.flush();
+            try {
+                duckDBBlockAppender.flush();
+            }
+            catch (SQLException exception) {
+                deferredFlushFailure = exception;
+                throw exception;
+            }
+        }
+    }
+
+    private void closeDuckDBBlockAppenderQuietly() {
+        DuckDBAppender appender = duckDBBlockAppender;
+        duckDBBlockAppender = null;
+        resetDuckDBBlockRowIds();
+        if (appender == null) {
+            return;
+        }
+        try {
+            appender.close();
+        }
+        catch (SQLException ignored) {
         }
     }
 
@@ -908,8 +1157,14 @@ public final class RelationalConsumerWriteBatch implements ConsumerWriteBatch {
 
     private void flushPendingBatch(int index) throws SQLException {
         if (pendingBatchCounts[index] > 0) {
-            batchStatements[index].executeBatch();
-            pendingBatchCounts[index] = 0;
+            try {
+                batchStatements[index].executeBatch();
+                pendingBatchCounts[index] = 0;
+            }
+            catch (SQLException exception) {
+                deferredFlushFailure = exception;
+                throw exception;
+            }
         }
     }
 

@@ -6,6 +6,7 @@ import java.util.regex.Matcher;
 import org.bukkit.ChatColor;
 import org.bukkit.DyeColor;
 import org.bukkit.command.CommandSender;
+import org.bukkit.command.ConsoleCommandSender;
 import org.bukkit.entity.Entity;
 import org.bukkit.entity.Villager;
 
@@ -13,6 +14,7 @@ import net.coreprotect.bukkit.BukkitAdapter;
 import net.coreprotect.config.ConfigHandler;
 import net.coreprotect.utility.Chat;
 import net.coreprotect.utility.Color;
+import net.coreprotect.utility.MinecraftVersion;
 import net.coreprotect.utility.Util;
 
 public class SpigotAdapter implements SpigotInterface {
@@ -36,7 +38,7 @@ public class SpigotAdapter implements SpigotInterface {
     public static final int SPIGOT_V26_3 = BukkitAdapter.BUKKIT_V26_3;
 
     public static void loadAdapter() {
-        if (!ConfigHandler.isSpigot || ConfigHandler.SERVER_VERSION == SPIGOT_UNAVAILABLE) {
+        if (!ConfigHandler.isSpigot || MinecraftVersion.fromAdapterVersion(ConfigHandler.SERVER_VERSION).isUnknown()) {
             Color.DARK_AQUA = ChatColor.DARK_AQUA.toString();
             SpigotAdapter.ADAPTER = new SpigotAdapter();
             return;
@@ -66,6 +68,9 @@ public class SpigotAdapter implements SpigotInterface {
 
     @Override
     public void sendComponent(CommandSender sender, String string, String bypass) {
+        if (sender == null || string == null) {
+            return;
+        }
         StringBuilder message = new StringBuilder();
         StringBuilder plainBuilder = new StringBuilder();
 
@@ -102,6 +107,31 @@ public class SpigotAdapter implements SpigotInterface {
         }
 
         Chat.sendMessage(sender, message.toString());
+    }
+
+    @Override
+    public void sendMessage(CommandSender sender, String message) {
+        sender.sendMessage(message);
+    }
+
+    @Override
+    public void sendLink(CommandSender sender, String label, String display, String url) {
+        sendLink(sender, label, display, null, url);
+    }
+
+    @Override
+    public void sendLink(CommandSender sender, String label, String display, String suffix, String url) {
+        if (sender == null) {
+            return;
+        }
+        String safeLabel = label == null ? "" : label;
+        String safeDisplay = display == null ? "" : display;
+        String safeSuffix = suffix == null ? "" : suffix;
+        String plain = safeLabel + safeDisplay + safeSuffix;
+        if (sender instanceof ConsoleCommandSender) {
+            plain = Chat.downsampleDarkAqua(plain);
+        }
+        sender.sendMessage(plain);
     }
 
     @Override

@@ -36,13 +36,14 @@ import net.coreprotect.utility.WorldUtils;
 final class ClickHouseEntitySpawnUpdates implements ConsumerEntitySpawnUpdates {
 
     private static final int SELECT_BATCH_SIZE = 500;
-    private static final String COLUMNS = "rowid,if(block_rowid_present=1,block_rowid,NULL) AS block_rowid,if(kill_rowid_present=1,kill_rowid,NULL) AS kill_rowid,uuid,current_wid,current_x,current_y,current_z,yaw,pitch,"
+    private static final String COLUMNS = "rowid,producer_id,if(block_rowid_present=1,block_rowid,NULL) AS block_rowid,if(kill_rowid_present=1,kill_rowid,NULL) AS kill_rowid,uuid,current_wid,current_x,current_y,current_z,yaw,pitch,"
             + ClickHouseSchema.binary("if(entity_data_present=1,entity_data,NULL)", "data")
             + ",removed,batch_sequence,batch_ordinal,time,wid,x AS key_x,z AS key_z";
 
     private final ClickHouseConsumerWriteBatch owner;
     private final String eventTable;
     private final UUID datasetId;
+    private final UUID producerId;
     private final Map<Integer, ClickHouseEntityState> states = new LinkedHashMap<>();
     private final Set<Integer> loadedTrackingRowIds = new HashSet<>();
     private final Set<UUID> loadedUuids = new HashSet<>();
@@ -54,6 +55,10 @@ final class ClickHouseEntitySpawnUpdates implements ConsumerEntitySpawnUpdates {
         this.owner = Objects.requireNonNull(owner, "owner");
         this.eventTable = Objects.requireNonNull(eventTable, "eventTable");
         datasetId = owner.database().getDatasetId();
+        UUID databaseProducerId = owner.database().getProducerId();
+        producerId = databaseProducerId != null
+                ? databaseProducerId
+                : (datasetId == null ? null : ClickHouseStorageIdentity.producerIdFor(datasetId));
     }
 
     void beginBatch() {
@@ -313,6 +318,9 @@ final class ClickHouseEntitySpawnUpdates implements ConsumerEntitySpawnUpdates {
 
     private void revive(EntitySpawnData data) throws Exception {
         ClickHouseEntityState state = findByUuid(data.getPreviousUuid(), true);
+        if (state == null) {
+            state = findByUuid(data.getPreviousUuid(), false);
+        }
         if (state != null) {
             requireAvailable(data.getUuid(), null, toTrackingRowId(state.getPointer().getRowId()));
             ClickHouseEntityState revived = withLocation(state.withUuid(data.getUuid()), data.getLocation()).withData(null).withRemoved(false);
@@ -510,11 +518,15 @@ final class ClickHouseEntitySpawnUpdates implements ConsumerEntitySpawnUpdates {
                 for (int ignored = 0; ignored < batch.size(); ignored++) {
                     placeholders.add("?");
                 }
-                String sql = "SELECT " + COLUMNS + " FROM " + eventTable + " FINAL WHERE family=? AND origin_x IS NOT NULL AND " + column + " IN(" + placeholders + ")" + additionalFilter;
+                String sql = "SELECT " + COLUMNS + " FROM " + eventTable + " FINAL"
+                        + " WHERE family=? AND origin_x IS NOT NULL"
+                        + " AND (dataset_id=toUUID(?) OR (dataset_id=toUUID('" + ClickHouseSchema.ZERO_UUID + "') AND write_version<" + ClickHouseSchema.VERSION + "))"
+                        + " AND " + column + " IN(" + placeholders + ")" + additionalFilter;
                 try (PreparedStatement statement = connection.prepareStatement(sql)) {
                     statement.setString(1, ClickHouseFamily.ENTITY_SPAWN.getTableName());
+                    statement.setString(2, Objects.requireNonNull(datasetId, "datasetId").toString());
                     for (int index = 0; index < batch.size(); index++) {
-                        statement.setObject(index + 2, batch.get(index));
+                        statement.setObject(index + 3, batch.get(index));
                     }
                     try (ResultSet resultSet = statement.executeQuery()) {
                         while (resultSet.next()) {
@@ -561,9 +573,26 @@ final class ClickHouseEntitySpawnUpdates implements ConsumerEntitySpawnUpdates {
         catch (IllegalStateException exception) {
             throw new SQLDataException("Invalid ClickHouse entity spawn row ID", exception);
         }
-        ClickHouseEventPointer pointer = new ClickHouseEventPointer(datasetId, ClickHouseFamily.ENTITY_SPAWN, resultSet.getLong("batch_sequence"), resultSet.getInt("batch_ordinal"), rowId, (int) resultSet.getLong("time"), resultSet.getInt("wid"), resultSet.getInt("key_x"), resultSet.getInt("key_z"));
+        ClickHouseEventPointer pointer;
+        try {
+            UUID resolvedProducerId = resolveProducerId(resultSet.getString("producer_id"));
+            pointer = new ClickHouseEventPointer(datasetId, ClickHouseFamily.ENTITY_SPAWN, resolvedProducerId, resultSet.getLong("batch_sequence"), resultSet.getInt("batch_ordinal"), rowId, (int) resultSet.getLong("time"), resultSet.getInt("wid"), resultSet.getInt("key_x"), resultSet.getInt("key_z"));
+        }
+        catch (IllegalArgumentException exception) {
+            throw new SQLDataException("Invalid ClickHouse entity spawn event pointer for row " + rowId, exception);
+        }
         byte[] data = DatabaseUtils.getBytes(resultSet, "data");
         return new ClickHouseEntityState(pointer, nullableLong(resultSet, "block_rowid"), nullableInteger(resultSet, "kill_rowid"), UUID.fromString(resultSet.getString("uuid")), resultSet.getInt("current_wid"), resultSet.getDouble("current_x"), resultSet.getDouble("current_y"), resultSet.getDouble("current_z"), resultSet.getFloat("yaw"), resultSet.getFloat("pitch"), data, resultSet.getInt("removed") == 1);
+    }
+
+    private UUID resolveProducerId(String rawProducerId) {
+        if (rawProducerId == null || rawProducerId.isEmpty() || ClickHouseSchema.ZERO_UUID.equals(rawProducerId)) {
+            return Objects.requireNonNull(producerId, "producerId");
+        }
+        UUID parsed = UUID.fromString(rawProducerId);
+        return parsed.getMostSignificantBits() == 0L && parsed.getLeastSignificantBits() == 0L
+                ? Objects.requireNonNull(producerId, "producerId")
+                : parsed;
     }
 
     private void append(int trackingRowId, ClickHouseEntityState state) throws SQLException {

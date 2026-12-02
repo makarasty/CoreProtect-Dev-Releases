@@ -6,6 +6,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
 
 import org.bukkit.Bukkit;
@@ -19,6 +20,7 @@ import org.bukkit.entity.Player;
 
 import net.coreprotect.command.parser.ActionParser;
 import net.coreprotect.command.parser.ParserUtils;
+import net.coreprotect.command.parser.RollbackStateParser;
 import net.coreprotect.command.parser.TimeParser;
 import net.coreprotect.config.Config;
 import net.coreprotect.config.ConfigHandler;
@@ -32,8 +34,13 @@ import net.coreprotect.language.Selector;
 import net.coreprotect.model.action.EntityActionFilter;
 import net.coreprotect.model.action.LookupActions;
 import net.coreprotect.model.lookup.StandardLookupRequest;
+import net.coreprotect.model.rollback.RollbackRowSnapshot;
+import net.coreprotect.model.rollback.SavedOrigin;
+import net.coreprotect.model.rollback.SavedRollbackEntry;
+import net.coreprotect.services.CoreProtectRuntime;
 import net.coreprotect.utility.Chat;
 import net.coreprotect.utility.Color;
+import net.coreprotect.utility.Util;
 import net.coreprotect.utility.WorldUtils;
 import net.coreprotect.utility.ErrorReporter;
 import net.coreprotect.utility.LookupThrottle;
@@ -44,9 +51,17 @@ public class RollbackRestoreCommand {
     }
 
     public static void runCommand(CommandSender player, Command command, boolean permission, String[] args, Location argLocation, long forceStart, long forceEnd, List<Object> savedRollback) {
+        if (args == null) {
+            args = new String[0];
+        }
         String lookupOnlyFlag = findLookupOnlyFlag(args);
         if (lookupOnlyFlag != null) {
             Chat.sendMessage(player, Color.DARK_AQUA + "CoreProtect " + Color.WHITE + "- " + Phrase.build(Phrase.INVALID_PARAMETER, lookupOnlyFlag));
+            return;
+        }
+        String unknownArgument = CommandParser.findUnknownKeyValueArgument(args, false, false);
+        if (unknownArgument != null) {
+            Chat.sendMessage(player, Color.DARK_AQUA + "CoreProtect " + Color.WHITE + "- " + Phrase.build(Phrase.INVALID_PARAMETER, unknownArgument));
             return;
         }
         if (!CommandParser.validateCoordinates(player, args)) {
@@ -54,7 +69,12 @@ public class RollbackRestoreCommand {
         }
         TimeParser.ParsedTime requestedTime = TimeParser.parseDurationArguments(args);
         if (requestedTime.invalidArgument() != null) {
-            Chat.sendMessage(player, Color.DARK_AQUA + "CoreProtect " + Color.WHITE + "- " + Phrase.build(Phrase.INVALID_PARAMETER, requestedTime.invalidArgument()));
+            if (requestedTime.isInvalidTimeRange()) {
+                Chat.sendMessage(player, Color.DARK_AQUA + "CoreProtect " + Color.WHITE + "- " + Phrase.build(Phrase.INVALID_TIME_RANGE, "t:1d-1h"));
+            }
+            else {
+                Chat.sendMessage(player, Color.DARK_AQUA + "CoreProtect " + Color.WHITE + "- " + Phrase.build(Phrase.INVALID_PARAMETER, requestedTime.invalidArgument()));
+            }
             return;
         }
 
@@ -77,7 +97,7 @@ public class RollbackRestoreCommand {
         boolean worldedit = CommandParser.parseWorldEdit(args);
         boolean forceglobal = CommandParser.parseForceGlobal(args);
         int preview = CommandParser.parsePreview(args);
-        String corecommand = args[0].toLowerCase(Locale.ROOT);
+        String corecommand = args.length > 0 && args[0] != null ? args[0].toLowerCase(Locale.ROOT) : "";
 
         if (argBlocks == null || argExclude == null || argExcludeUsers == null) {
             return;
@@ -93,6 +113,9 @@ public class RollbackRestoreCommand {
         }
         if (ConfigHandler.purgeRunning) {
             Chat.sendMessage(player, Color.DARK_AQUA + "CoreProtect " + Color.WHITE + "- " + Phrase.build(Phrase.PURGE_IN_PROGRESS));
+            return;
+        }
+        if (!CoreProtectRuntime.checkCommandReadiness(player, true)) {
             return;
         }
         if (argWid == -1) {
@@ -124,13 +147,9 @@ public class RollbackRestoreCommand {
             Chat.sendMessage(player, Color.DARK_AQUA + "CoreProtect " + Color.WHITE + "- " + Phrase.build(Phrase.ROLLBACK_IN_PROGRESS));
             return;
         }
-        Object[] lookupThrottle = ConfigHandler.lookupThrottle.get(player.getName());
-        if (lookupThrottle != null && ((boolean) lookupThrottle[0] || System.currentTimeMillis() - (long) lookupThrottle[1] < 100)) {
-            Chat.sendMessage(player, Color.DARK_AQUA + "CoreProtect " + Color.WHITE + "- " + Phrase.build(Phrase.DATABASE_BUSY));
+        if (CommandThrottle.isThrottled(player, CommandThrottle.LOOKUP_MILLIS)) {
+            Chat.sendMessage(player, Color.DARK_AQUA + "CoreProtect " + Color.WHITE + "- " + Phrase.build(Phrase.COMMAND_THROTTLED));
             return;
-        }
-        if (preview > 1 && forceStart <= 0) {
-            preview = 1;
         }
 
         if (permission) {
@@ -141,13 +160,14 @@ public class RollbackRestoreCommand {
             final int finalAction = a;
 
             int DEFAULT_RADIUS = Config.getGlobal().DEFAULT_RADIUS;
-            boolean exactEntityContainer = argUsers.contains("#container") && ConfigHandler.lookupEntityContainer.get(player.getName()) != null;
+            boolean exactEntityContainer = argUsers.contains("#container")
+                    && (savedRollback != null || LookupCommand.resolveContainerEntityId(player.getName()) != null);
             if ((player instanceof Player || player instanceof BlockCommandSender) && argRadius == null && DEFAULT_RADIUS > 0 && !forceglobal && !argAction.contains(LookupActions.ITEM) && !argAction.contains(LookupActions.INSPECT_CONTAINER) && !exactEntityContainer) {
                 Location location = lo;
-                int xmin = location.getBlockX() - DEFAULT_RADIUS;
-                int xmax = location.getBlockX() + DEFAULT_RADIUS;
-                int zmin = location.getBlockZ() - DEFAULT_RADIUS;
-                int zmax = location.getBlockZ() + DEFAULT_RADIUS;
+                int xmin = Util.clampCoordinate((long) location.getBlockX() - DEFAULT_RADIUS);
+                int xmax = Util.clampCoordinate((long) location.getBlockX() + DEFAULT_RADIUS);
+                int zmin = Util.clampCoordinate((long) location.getBlockZ() - DEFAULT_RADIUS);
+                int zmax = Util.clampCoordinate((long) location.getBlockZ() + DEFAULT_RADIUS);
                 argRadius = new Integer[] { DEFAULT_RADIUS, xmin, xmax, null, null, zmin, zmax, 0 };
             }
             // if (arg_radius==-2)arg_radius = -1;
@@ -170,7 +190,7 @@ public class RollbackRestoreCommand {
             }
 
             if (LookupActions.isInventoryLookup(argAction)) {
-                if (argUsers.size() == 0) {
+                if (argUsers.size() == 0 || argUsers.stream().anyMatch(user -> user != null && user.startsWith("#"))) {
                     Chat.sendMessage(player, Color.DARK_AQUA + "CoreProtect " + Color.WHITE + "- " + Phrase.build(Phrase.MISSING_ACTION_USER));
                     return;
                 }
@@ -236,40 +256,72 @@ public class RollbackRestoreCommand {
                     }
                 }
 
+                SavedRollbackEntry savedEntry = savedRollback != null ? ConfigHandler.savedRollbackStore().entryFor(player, savedRollback) : null;
+                RollbackRowSnapshot preResolvedSnapshot = savedEntry != null ? savedEntry.snapshot() : null;
+                Integer resolvedContainerEntityId = savedEntry != null ? savedEntry.containerEntityId() : null;
                 if (rollbackusers.contains("#container")) {
                     if (argAction.contains(LookupActions.ITEM)) {
                         Chat.sendMessage(player, Color.DARK_AQUA + "CoreProtect " + Color.WHITE + "- " + Phrase.build(Phrase.INVALID_USERNAME, "#container"));
                         return;
                     }
 
-                    StandardLookupRequest.Scope container = LookupCommand.containerScope(player.getName());
-                    if (container != null) {
+                    if (savedRollback != null) {
                         if (preview > 0) {
                             Chat.sendMessage(player, Color.DARK_AQUA + "CoreProtect " + Color.WHITE + "- " + Phrase.build(Phrase.PREVIEW_TRANSACTION, Selector.FIRST));
                             return;
                         }
-                        else {
-                            String containerWorldName = WorldUtils.getWorldName(container.worldId);
-                            World containerWorld = Bukkit.getServer().getWorld(containerWorldName);
-                            if (containerWorld == null) {
-                                Chat.sendMessage(player, Color.DARK_AQUA + "CoreProtect " + Color.WHITE + "- " + Phrase.build(Phrase.WORLD_NOT_FOUND, containerWorldName));
-                                return;
+                        if (preResolvedSnapshot != null) {
+                            if (preResolvedSnapshot.entityContainerRowIds().length > 0 && preResolvedSnapshot.containerRowIds().length == 0) {
+                                if (resolvedContainerEntityId == null) {
+                                    resolvedContainerEntityId = 0;
+                                }
                             }
-                            argAction.add(LookupActions.INSPECT_CONTAINER);
-                            argRadius = null;
-                            argWid = 0;
-                            lo = container.location();
-                            if (lo == null) {
-                                lo = new Location(containerWorld, container.x, container.y, container.z);
-                            }
-                            else {
-                                lo.setWorld(containerWorld);
+                            else if (preResolvedSnapshot.containerRowIds().length > 0) {
+                                resolvedContainerEntityId = null;
                             }
                         }
+                        boolean requiresSavedLocation = preResolvedSnapshot == null
+                                ? resolvedContainerEntityId == null
+                                : (!preResolvedSnapshot.isEmpty() && preResolvedSnapshot.containerRowIds().length > 0);
+                        if (requiresSavedLocation && lo == null) {
+                            Chat.sendMessage(player, Color.DARK_AQUA + "CoreProtect " + Color.WHITE + "- " + Phrase.build(Phrase.INVALID_CONTAINER));
+                            return;
+                        }
+                        argAction.add(LookupActions.INSPECT_CONTAINER);
+                        argRadius = null;
+                        argWid = 0;
                     }
                     else {
-                        Chat.sendMessage(player, Color.DARK_AQUA + "CoreProtect " + Color.WHITE + "- " + Phrase.build(Phrase.INVALID_CONTAINER));
-                        return;
+                        StandardLookupRequest.Scope container = LookupCommand.containerScope(player.getName());
+                        if (container != null) {
+                            if (preview > 0) {
+                                Chat.sendMessage(player, Color.DARK_AQUA + "CoreProtect " + Color.WHITE + "- " + Phrase.build(Phrase.PREVIEW_TRANSACTION, Selector.FIRST));
+                                return;
+                            }
+                            else {
+                                String containerWorldName = WorldUtils.getWorldName(container.worldId);
+                                World containerWorld = Bukkit.getServer().getWorld(containerWorldName);
+                                if (containerWorld == null) {
+                                    Chat.sendMessage(player, Color.DARK_AQUA + "CoreProtect " + Color.WHITE + "- " + Phrase.build(Phrase.WORLD_NOT_FOUND, containerWorldName));
+                                    return;
+                                }
+                                argAction.add(LookupActions.INSPECT_CONTAINER);
+                                argRadius = null;
+                                argWid = 0;
+                                lo = container.location();
+                                if (lo == null) {
+                                    lo = new Location(containerWorld, container.x, container.y, container.z);
+                                }
+                                else {
+                                    lo.setWorld(containerWorld);
+                                }
+                                resolvedContainerEntityId = LookupCommand.resolveContainerEntityId(player.getName());
+                            }
+                        }
+                        else {
+                            Chat.sendMessage(player, Color.DARK_AQUA + "CoreProtect " + Color.WHITE + "- " + Phrase.build(Phrase.INVALID_CONTAINER));
+                            return;
+                        }
                     }
                 }
 
@@ -277,7 +329,7 @@ public class RollbackRestoreCommand {
                 if (startTime > 0) {
                     long unixtimestamp = (System.currentTimeMillis() / 1000L);
                     long timeStart = unixtimestamp - startTime;
-                    long timeEnd = endTime > 0 ? (unixtimestamp - endTime) : 0;
+                    long timeEnd = endTime > 0 ? (unixtimestamp - endTime) : (preview == 1 ? unixtimestamp : 0);
                     if (forceStart > 0) {
                         timeStart = forceStart;
                         timeEnd = forceEnd;
@@ -299,6 +351,8 @@ public class RollbackRestoreCommand {
                         final EntityActionFilter finalEntityActionFilter = argEntityActionFilter;
                         final String[] finalArgs = args;
                         final int finalPreview = preview;
+                        final Integer finalContainerEntityId = resolvedContainerEntityId;
+                        final SavedOrigin operationOrigin = SavedOrigin.capture(player, ConfigHandler.savedRollbackStore().generation());
 
                         Consumer.OperationStartResult startResult = Consumer.claimRollback(player.getName(), finalPreview == 0);
                         if (startResult != Consumer.OperationStartResult.STARTED) {
@@ -308,15 +362,47 @@ public class RollbackRestoreCommand {
                             Chat.sendMessage(player, Color.DARK_AQUA + "CoreProtect " + Color.WHITE + "- " + Phrase.build(phrase));
                             return;
                         }
+                        final Consumer.RollbackClaim rollbackClaim = Consumer.consumeRollbackClaim(player.getName());
+                        final AtomicBoolean rollbackReleased = new AtomicBoolean(false);
+                        final Runnable releaseRollback = () -> {
+                            if (!rollbackReleased.compareAndSet(false, true)) {
+                                return;
+                            }
+                            if (rollbackClaim != null) {
+                                rollbackClaim.release();
+                            }
+                            else {
+                                Consumer.releaseRollback(player2.getName());
+                            }
+                        };
 
                         class BasicThread2 implements Runnable {
                             @Override
                             public void run() {
-                                LookupThrottle.Claim claim = LookupThrottle.acquire(player.getName(), 100);
+                                LookupThrottle.Claim claim = LookupThrottle.acquire(player, 100);
                                 if (claim == null) {
-                                    Consumer.releaseRollback(player.getName());
-                                    Chat.sendMessage(player, Color.DARK_AQUA + "CoreProtect " + Color.WHITE + "- " + Phrase.build(Phrase.DATABASE_BUSY));
+                                    releaseRollback.run();
+                                    Chat.sendMessage(player, Color.DARK_AQUA + "CoreProtect " + Color.WHITE + "- " + Phrase.build(Phrase.COMMAND_THROTTLED));
                                     return;
+                                }
+                                RollbackRowSnapshot replaySnapshot = savedRollback != null
+                                        ? ConfigHandler.savedRollbackStore().snapshotFor(player2, savedRollback)
+                                        : null;
+                                if (savedRollback != null && (!operationOrigin.isCurrent(player2, ConfigHandler.savedRollbackStore())
+                                        || !ConfigHandler.savedRollbackStore().isOriginCurrent(player2, savedRollback))) {
+                                    releaseRollback.run();
+                                    claim.close();
+                                    return;
+                                }
+                                if (replaySnapshot != null && !replaySnapshot.isEmpty()) {
+                                    Consumer.awaitPendingRollbackPublications(5_000L, () ->
+                                            !ConfigHandler.savedRollbackStore().isOriginCurrent(player2, savedRollback)
+                                                    || !operationOrigin.isCurrent(player2, ConfigHandler.savedRollbackStore()));
+                                    if (!operationOrigin.isCurrent(player2, ConfigHandler.savedRollbackStore())) {
+                                        releaseRollback.run();
+                                        claim.close();
+                                        return;
+                                    }
                                 }
                                 try (Connection connection = Database.getConnection(false, 1000);
                                         Statement statement = connection == null ? null : connection.createStatement()) {
@@ -393,7 +479,8 @@ public class RollbackRestoreCommand {
                                             BooleanSupplier admission = null;
                                             if (savedRollback != null) {
                                                 admission = () -> {
-                                                    if (!consumeSavedRollback(player2.getName(), savedRollback)) {
+                                                    if (!operationOrigin.isCurrent(player2, ConfigHandler.savedRollbackStore())
+                                                            || !consumeSavedRollback(player2, savedRollback)) {
                                                         Chat.sendMessage(player2, Color.DARK_AQUA + "CoreProtect " + Color.WHITE + "- " + Phrase.build(Phrase.ROLLBACK_ABORTED));
                                                         return false;
                                                     }
@@ -405,20 +492,40 @@ public class RollbackRestoreCommand {
                                                 sendStarted(player2, userLabel, finalPreview, action);
                                             }
 
-                                            boolean completed = true;
-                                            if (finalArgAction.contains(LookupActions.INSPECT_CONTAINER) && ConfigHandler.lookupEntityContainer.get(player2.getName()) == null) {
-                                                completed = ContainerRollback.performContainerRollbackRestore(statement, player2, uuidList, rollbackusers2, rtime, blist, elist, euserlist, finalArgAction, location, radius, finalTimeStart, finalTimeEnd, restrictWorld, false, verbose, action, admission);
+                                            RollbackRowSnapshot.Builder snapshotBuilder = finalPreview == 0 ? RollbackRowSnapshot.builder() : null;
+                                            Runnable releaseBeforeCompletion = () -> {
+                                                try {
+                                                    if (finalPreview < 2) {
+                                                        List<Object> list = new ArrayList<>();
+                                                        list.add(finalTimeStart);
+                                                        list.add(finalTimeEnd);
+                                                        list.add(finalArgs);
+                                                        list.add(locationFinal);
+                                                        RollbackRowSnapshot capturedSnapshot = snapshotBuilder != null ? snapshotBuilder.build() : null;
+                                                        SavedRollbackEntry entry = new SavedRollbackEntry(list, operationOrigin, finalPreview == 1, capturedSnapshot, finalContainerEntityId);
+                                                        ConfigHandler.savedRollbackStore().rememberIfCurrent(player2, entry, ConfigHandler.lastRollback);
+                                                    }
+                                                }
+                                                finally {
+                                                    releaseRollback.run();
+                                                    claim.close();
+                                                }
+                                            };
+                                            if (shouldUseContainerRollback(finalArgAction, replaySnapshot, finalContainerEntityId, location)) {
+                                                if (replaySnapshot != null || snapshotBuilder != null) {
+                                                    ContainerRollback.performContainerRollbackRestore(statement, player2, uuidList, rollbackusers2, rtime, blist, elist, euserlist, finalArgAction, location, radius, finalTimeStart, finalTimeEnd, restrictWorld, false, verbose, action, admission, replaySnapshot, snapshotBuilder, releaseBeforeCompletion);
+                                                }
+                                                else {
+                                                    ContainerRollback.performContainerRollbackRestore(statement, player2, uuidList, rollbackusers2, rtime, blist, elist, euserlist, finalArgAction, location, radius, finalTimeStart, finalTimeEnd, restrictWorld, false, verbose, action, admission, null, null, releaseBeforeCompletion);
+                                                }
                                             }
                                             else {
-                                                completed = Rollback.performRollbackRestore(statement, player2, uuidList, rollbackusers2, rtime, blist, elist, euserlist, finalArgAction, finalEntityActionFilter, location, radius, finalTimeStart, finalTimeEnd, restrictWorld, false, verbose, action, finalPreview, admission) != null;
-                                            }
-                                            if (completed && finalPreview < 2) {
-                                                List<Object> list = new ArrayList<>();
-                                                list.add(finalTimeStart);
-                                                list.add(finalTimeEnd);
-                                                list.add(finalArgs);
-                                                list.add(locationFinal);
-                                                ConfigHandler.lastRollback.put(player2.getName(), list);
+                                                if (replaySnapshot != null || snapshotBuilder != null) {
+                                                    Rollback.performRollbackRestore(statement, player2, uuidList, rollbackusers2, rtime, blist, elist, euserlist, finalArgAction, finalEntityActionFilter, location, radius, finalTimeStart, finalTimeEnd, restrictWorld, false, verbose, action, finalPreview, admission, replaySnapshot, snapshotBuilder, releaseBeforeCompletion);
+                                                }
+                                                else {
+                                                    Rollback.performRollbackRestore(statement, player2, uuidList, rollbackusers2, rtime, blist, elist, euserlist, finalArgAction, finalEntityActionFilter, location, radius, finalTimeStart, finalTimeEnd, restrictWorld, false, verbose, action, finalPreview, admission, null, null, releaseBeforeCompletion);
+                                                }
                                             }
                                         }
                                         else {
@@ -433,7 +540,7 @@ public class RollbackRestoreCommand {
                                     ErrorReporter.report(e);
                                 }
                                 finally {
-                                    Consumer.releaseRollback(player2.getName());
+                                    releaseRollback.run();
                                     claim.close();
                                 }
                             }
@@ -442,7 +549,7 @@ public class RollbackRestoreCommand {
                             new Thread(new BasicThread2()).start();
                         }
                         catch (RuntimeException | Error e) {
-                            Consumer.releaseRollback(player.getName());
+                            releaseRollback.run();
                             throw e;
                         }
                     }
@@ -484,22 +591,37 @@ public class RollbackRestoreCommand {
         }
     }
 
-    private static boolean consumeSavedRollback(String playerName, List<Object> savedRollback) {
-        Map<String, List<Object>> history = ConfigHandler.lastRollback;
-        synchronized (history) {
-            if (history.get(playerName) != savedRollback) {
+    private static boolean shouldUseContainerRollback(List<Integer> actionList, RollbackRowSnapshot replaySnapshot, Integer savedContainerEntityId, Location location) {
+        if (!actionList.contains(LookupActions.INSPECT_CONTAINER)) {
+            return false;
+        }
+        if (replaySnapshot != null) {
+            if (replaySnapshot.isEmpty()) {
+                return location != null && location.getWorld() != null && savedContainerEntityId == null;
+            }
+            if (replaySnapshot.entityContainerRowIds().length > 0 && replaySnapshot.containerRowIds().length == 0) {
                 return false;
             }
-            history.remove(playerName);
-            return true;
+            if (replaySnapshot.containerRowIds().length > 0) {
+                return true;
+            }
         }
+        return savedContainerEntityId == null;
+    }
+
+    private static boolean consumeSavedRollback(CommandSender sender, List<Object> savedRollback) {
+        return ConfigHandler.savedRollbackStore().consumeIfCurrent(sender, savedRollback, ConfigHandler.lastRollback);
     }
 
     private static String findLookupOnlyFlag(String[] args) {
+        if (args == null) {
+            return null;
+        }
         for (int index = 1; index < args.length; index++) {
             String raw = args[index];
             String argument = ParserUtils.normalize(raw);
-            if (argument.equals("#count") || argument.equals("#sum") || argument.equals("#summary") || argument.equals("count") || argument.equals("sum")) {
+            if (argument.equals("#count") || argument.equals("#sum") || argument.equals("#summary") || argument.equals("count") || argument.equals("sum")
+                    || RollbackStateParser.isModifier(argument)) {
                 return raw.trim();
             }
         }

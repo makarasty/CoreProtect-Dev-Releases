@@ -2,9 +2,10 @@ package net.coreprotect.utility;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
 
 import org.bukkit.Bukkit;
 import org.bukkit.Material;
@@ -32,7 +33,7 @@ import net.coreprotect.worldedit.WorldEditBlockState;
 
 public class BlockUtils {
 
-    private static final int BLOCK_DATA_CACHE_LIMIT = 4096;
+    private static final int BLOCK_DATA_CACHE_LIMIT = 16_384;
     private static volatile BlockDataCache blockDataCache;
 
     private BlockUtils() {
@@ -95,13 +96,8 @@ public class BlockUtils {
             }
         }
 
-        if (cache != null && resolved) {
-            synchronized (cache) {
-                if (cache.size() >= BLOCK_DATA_CACHE_LIMIT) {
-                    cache.clear();
-                }
-                cache.put(cacheKey, new CachedBlockData(result));
-            }
+        if (cache != null && resolved && !ConfigHandler.isMappingTransactionActive()) {
+            cache.put(cacheKey, new CachedBlockData(result));
         }
         return result;
     }
@@ -118,11 +114,22 @@ public class BlockUtils {
         return cache.entries;
     }
 
+    public static void invalidateBlockDataCache() {
+        blockDataCache = null;
+    }
+
     private static final class BlockDataCache {
 
         private final Map<Integer, String> materials;
         private final Map<String, Integer> blockdata;
-        private final Map<BlockDataCacheKey, CachedBlockData> entries = new ConcurrentHashMap<>();
+        private final Map<BlockDataCacheKey, CachedBlockData> entries = Collections.synchronizedMap(new LinkedHashMap<BlockDataCacheKey, CachedBlockData>(16, 0.75f, true) {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            protected boolean removeEldestEntry(Map.Entry<BlockDataCacheKey, CachedBlockData> eldest) {
+                return size() > BLOCK_DATA_CACHE_LIMIT;
+            }
+        });
 
         private BlockDataCache(Map<Integer, String> materials, Map<String, Integer> blockdata) {
             this.materials = materials;
@@ -350,6 +357,10 @@ public class BlockUtils {
             default:
                 return false;
         }
+    }
+
+    public static boolean isBlock(Material type) {
+        return type != null && type.isBlock();
     }
 
     public static boolean solidBlock(Material type) {

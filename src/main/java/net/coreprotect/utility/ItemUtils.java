@@ -30,7 +30,7 @@ public class ItemUtils {
     private static final int MAX_GIVABLE_ITEMS = 4096;
     private static final Map<Integer, ItemStack> GIVABLE_ITEMS = new LinkedHashMap<>(16, 0.75f, true);
     private static final Map<ItemStack, Integer> GIVABLE_ITEM_IDS = new HashMap<>();
-    private static long nextGivableItemId;
+    private static long nextGivableItemId = 1L;
 
     private static final Object UNSERIALIZABLE_VALUE = new Object();
     private static final Logger LOGGER = Logger.getLogger("CoreProtect");
@@ -132,6 +132,9 @@ public class ItemUtils {
             ItemStack clonedItem = null;
             if (itemStack != null) {
                 clonedItem = itemStack.clone();
+                if (clonedItem == null) {
+                    clonedItem = itemStack;
+                }
             }
             result[count] = clonedItem;
             count++;
@@ -299,17 +302,30 @@ public class ItemUtils {
         return contents;
     }
 
+    public static boolean isItemFrame(Material type) {
+        if (type == null) {
+            return false;
+        }
+        return BukkitAdapter.ADAPTER != null
+                ? BukkitAdapter.ADAPTER.isItemFrame(type)
+                : (type == Material.ITEM_FRAME || "GLOW_ITEM_FRAME".equals(type.name()));
+    }
+
     public static ItemStack[] getContainerContents(Material type, Object container, Location location) {
-        if (!Config.getConfig(location.getWorld()).ITEM_TRANSACTIONS) {
+        if (type == null || location == null) {
             return null;
         }
 
-        boolean itemFrame = BukkitAdapter.ADAPTER.isItemFrame(type);
+        boolean itemFrame = isItemFrame(type);
         if (!itemFrame && !BlockGroup.CONTAINERS.contains(type)) {
             return null;
         }
 
         boolean armorStand = type == Material.ARMOR_STAND;
+        Config config = Config.getConfig(location.getWorld());
+        if (config == null || !((armorStand || itemFrame) ? config.ITEM_TRANSACTIONS : config.CONTAINER_TRANSACTIONS)) {
+            return null;
+        }
         ItemStack[] contents = null;
         try {
             if (armorStand) {
@@ -383,7 +399,9 @@ public class ItemUtils {
             return material;
         }
 
-        material = BukkitAdapter.ADAPTER.getPlantSeeds(material);
+        if (BukkitAdapter.ADAPTER != null) {
+            material = BukkitAdapter.ADAPTER.getPlantSeeds(material);
+        }
         if (material.name().contains("WALL_")) {
             Material baseMaterial = Material.getMaterial(material.name().replace("WALL_", ""));
             if (baseMaterial != null) {
@@ -396,7 +414,7 @@ public class ItemUtils {
 
     public static Material inventoryItemFilter(Material material, boolean blockTable) {
         material = itemFilter(material, blockTable);
-        if (material == null) {
+        if (material == null || BlockUtils.isAir(material) || "AIR".equals(material.name()) || "CAVE_AIR".equals(material.name()) || "VOID_AIR".equals(material.name())) {
             return null;
         }
 
@@ -689,7 +707,8 @@ public class ItemUtils {
     public static ItemMeta deserializeItemMeta(Class<? extends ItemMeta> itemMetaClass, Map<String, Object> args) {
         try {
             org.bukkit.configuration.serialization.DelegateDeserialization delegate = itemMetaClass.getAnnotation(org.bukkit.configuration.serialization.DelegateDeserialization.class);
-            return (ItemMeta) org.bukkit.configuration.serialization.ConfigurationSerialization.deserializeObject(args, delegate.value());
+            Class<? extends org.bukkit.configuration.serialization.ConfigurationSerializable> targetClass = delegate != null ? delegate.value() : itemMetaClass;
+            return (ItemMeta) org.bukkit.configuration.serialization.ConfigurationSerialization.deserializeObject(args, targetClass);
         }
         catch (Exception e) { // only print exception on development branch
             ErrorReporter.report(e, ConfigHandler.EDITION_BRANCH.contains("-dev"));
@@ -710,6 +729,20 @@ public class ItemUtils {
 
         ItemStack item = new ItemStack(material, amount);
         return (ItemStack) net.coreprotect.database.rollback.Rollback.populateItemStack(item, metadata)[2];
+    }
+
+    public static net.coreprotect.database.rollback.RollbackUtil.ContainerItem decodeContainerItem(byte[] metadata, int type, int amount) {
+        if (metadata == null || metadata.length == 0 || amount <= 0) {
+            return null;
+        }
+
+        Material material = MaterialUtils.getType(type);
+        if (material == null || BlockUtils.isAir(material) || !material.isItem()) {
+            return null;
+        }
+
+        ItemStack item = new ItemStack(material, amount);
+        return net.coreprotect.database.rollback.RollbackUtil.decodeContainerItem(item, metadata);
     }
 
     public static String getEnchantments(byte[] metadata, int type, int amount) {

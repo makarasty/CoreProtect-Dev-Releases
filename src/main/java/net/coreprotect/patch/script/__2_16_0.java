@@ -10,24 +10,32 @@ import java.util.Map;
 
 import net.coreprotect.config.ConfigHandler;
 import net.coreprotect.database.Database;
+import net.coreprotect.database.DatabaseType;
 import net.coreprotect.patch.Patch;
 import net.coreprotect.utility.ErrorReporter;
 
-public class __2_16_0 {
+public class __2_16_0 implements PatchScript {
 
-    protected static boolean patch(Statement statement) {
+    @Override
+    public String version() {
+        return "2.16.0";
+    }
+
+    @Override
+    public boolean apply(Statement statement, DatabaseType databaseType) {
         try {
             String prefix = ConfigHandler.prefix;
-            updateSkulls(statement, prefix + "skull");
+            boolean mysql = databaseType != null && databaseType.isMySQL();
+            updateSkulls(statement, prefix + "skull", databaseType, mysql);
             if (!Patch.continuePatch()) {
                 return false;
             }
-            LegacyPatchTransaction.run(statement, () -> statement.executeUpdate("DELETE FROM " + prefix + "block WHERE y=0 AND type IN (SELECT id FROM "
+            LegacyPatchTransaction.run(statement, databaseType, () -> statement.executeUpdate("DELETE FROM " + prefix + "block WHERE y=0 AND type IN (SELECT id FROM "
                     + prefix + "material_map WHERE material LIKE '%_CONCRETE' OR material LIKE '%_CONCRETE_POWDER')"));
             if (!Patch.continuePatch()) {
                 return false;
             }
-            LegacyPatchTransaction.run(statement, () -> removeUnusedUsers(statement, prefix));
+            LegacyPatchTransaction.run(statement, databaseType, () -> removeUnusedUsers(statement, prefix));
             return true;
         }
         catch (Exception e) {
@@ -36,15 +44,19 @@ public class __2_16_0 {
         }
     }
 
-    private static void updateSkulls(Statement statement, String table) throws SQLException {
-        Map<String, String> columns = LegacyPatchSchema.columns(statement, table);
+    protected static boolean patch(Statement statement) {
+        return new __2_16_0().apply(statement);
+    }
+
+    private static void updateSkulls(Statement statement, String table, DatabaseType databaseType, boolean mysql) throws SQLException {
+        Map<String, String> columns = LegacyPatchSchema.columns(statement, databaseType, table);
         List<String> obsolete = new ArrayList<>();
         for (String column : List.of("type", "data", "rotation")) {
             if (columns.containsKey(column)) {
                 obsolete.add(column);
             }
         }
-        if (ConfigHandler.databaseType.isMySQL()) {
+        if (mysql) {
             List<String> changes = new ArrayList<>();
             if (!obsolete.isEmpty()) {
                 changes.add("MODIFY owner VARCHAR(64)");
@@ -60,7 +72,7 @@ public class __2_16_0 {
             String temporary = table + "_temp";
             String copied = columns.containsKey("skin") ? "id,time,owner,skin" : "id,time,owner";
             String skin = columns.containsKey("skin") ? ", skin TEXT" : "";
-            LegacyPatchTransaction.run(statement, () -> {
+            LegacyPatchTransaction.run(statement, databaseType, () -> {
                 statement.executeUpdate("ALTER TABLE " + table + " RENAME TO " + temporary);
                 statement.executeUpdate("CREATE TABLE " + table + " (id INTEGER PRIMARY KEY ASC, time INTEGER, owner TEXT" + skin + ")");
                 statement.executeUpdate("INSERT INTO " + table + " (" + copied + ") SELECT " + copied + " FROM " + temporary);

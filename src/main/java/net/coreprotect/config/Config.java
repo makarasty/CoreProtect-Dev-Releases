@@ -7,14 +7,24 @@ import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.StandardOpenOption;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 
 import org.bukkit.Bukkit;
+import org.bukkit.Keyed;
+import org.bukkit.NamespacedKey;
 import org.bukkit.World;
 
 import net.coreprotect.CoreProtect;
@@ -26,9 +36,36 @@ public class Config {
 
     private static final Map<String, String[]> HEADERS = new HashMap<>();
     private static final Map<String, String> DEFAULT_VALUES = new LinkedHashMap<>();
+    private static final Set<String> HIDDEN_KEYS = Set.of(
+            "enable-ssl",
+            "mysql-allow-public-key-retrieval",
+            "disable-wal",
+            "hover-events",
+            "database-lock",
+            "log-cancelled-chat",
+            "hopper-filter-meta",
+            "duplicate-suppression",
+            "exclude-tnt",
+            "network-debug",
+            "unknown-logging",
+            "maximum-pool-size",
+            "clickhouse-consumer-delay",
+            "use-mysql",
+            "duckdb-consumer-delay",
+            "duckdb-file",
+            "sqlite-database",
+            "sqlite-file",
+            "sqlite-checkpoint-interval-seconds",
+            "auto-purge-time",
+            "container-transactions",
+            "player-usernames");
+    private static final Map<String, Config> EXACT_CONFIG_BY_WORLD_NAME = new ConcurrentHashMap<>();
     private static final Map<String, Config> CONFIG_BY_WORLD_NAME = new ConcurrentHashMap<>();
     private static final String DEFAULT_FILE_HEADER = "# CoreProtect Config";
     public static final String LINE_SEPARATOR = "\n";
+    public static final int DEFAULT_LOOKUP_ROWS = 5;
+    public static final int MIN_LOOKUP_ROWS = 1;
+    public static final int MAX_LOOKUP_ROWS = 15;
 
     private static volatile Config global = new Config();
     private final HashMap<String, String> config;
@@ -42,7 +79,9 @@ public class Config {
     public String CLICKHOUSE_PASSWORD;
     public String DUCKDB_MEMORY_LIMIT;
     public String DUCKDB_MAX_TEMP_DIRECTORY_SIZE;
+    public String DUCKDB_FILE = "database.duckdb";
     public String SQLITE_DATABASE;
+    public String SQLITE_FILE;
     public volatile String PREFIX;
     public String MYSQL_HOST;
     public String MYSQL_DATABASE;
@@ -52,6 +91,7 @@ public class Config {
     public String AUTO_PURGE;
     public String AUTO_PURGE_TIME;
     public boolean ENABLE_SSL;
+    public boolean MYSQL_ALLOW_PUBLIC_KEY_RETRIEVAL;
     public boolean CLICKHOUSE_TLS;
     public boolean DISABLE_WAL;
     public boolean HOVER_EVENTS;
@@ -94,6 +134,7 @@ public class Config {
     public boolean LAVA_FLOW;
     public boolean LIQUID_TRACKING;
     public boolean ITEM_TRANSACTIONS;
+    public boolean CONTAINER_TRANSACTIONS;
     public boolean ITEM_DROPS;
     public boolean ITEM_PICKUPS;
     public boolean HOPPER_TRANSACTIONS;
@@ -103,15 +144,18 @@ public class Config {
     public boolean PLAYER_SESSIONS;
     public boolean UNKNOWN_LOGGING;
     public boolean USERNAME_CHANGES;
+    public boolean PLAYER_USERNAMES;
     public boolean WORLDEDIT;
     public int MAXIMUM_POOL_SIZE;
     public int CLICKHOUSE_PORT;
-    public int CLICKHOUSE_CONSUMER_DELAY;
+    public int CLICKHOUSE_CONSUMER_DELAY = 2500;
     public int DUCKDB_CONSUMER_DELAY = 2500;
     public int MYSQL_PORT;
     public int DEFAULT_RADIUS;
     public int DUCKDB_THREADS;
     public int MAX_RADIUS;
+    public int LOOKUP_ROWS;
+    public int SQLITE_CHECKPOINT_INTERVAL_SECONDS = 30;
 
     static {
         DEFAULT_VALUES.put("donation-key", "");
@@ -139,6 +183,7 @@ public class Config {
         DEFAULT_VALUES.put("verbose", "true");
         DEFAULT_VALUES.put("default-radius", "10");
         DEFAULT_VALUES.put("max-radius", "100");
+        DEFAULT_VALUES.put("lookup-rows", "5");
         DEFAULT_VALUES.put("rollback-items", "true");
         DEFAULT_VALUES.put("rollback-entities", "true");
         DEFAULT_VALUES.put("skip-generic-data", "true");
@@ -190,6 +235,7 @@ public class Config {
         HEADERS.put("verbose", new String[] { "# If enabled, extra data is displayed during rollbacks and restores.", "# Can be manually triggered by adding \"#verbose\" to your rollback command." });
         HEADERS.put("default-radius", new String[] { "# If no radius is specified in a rollback or restore, this value will be", "# used as the radius. Set to \"0\" to disable automatically adding a radius." });
         HEADERS.put("max-radius", new String[] { "# The maximum radius that can be used in a command. Set to \"0\" to disable.", "# To run a rollback or restore without a radius, you can use \"r:#global\"." });
+        HEADERS.put("lookup-rows", new String[] { "# Default number of lookup rows per page (min 1, max 15)." });
         HEADERS.put("rollback-items", new String[] { "# If enabled, items taken from containers (etc) will be included in rollbacks." });
         HEADERS.put("rollback-entities", new String[] { "# If enabled, entity kills and player-attributed entity spawns will be included in rollbacks." });
         HEADERS.put("skip-generic-data", new String[] { "# If enabled, generic data, like zombies burning in daylight, won't be logged." });
@@ -231,6 +277,7 @@ public class Config {
 
     private void readValues() {
         this.ENABLE_SSL = this.getBoolean("enable-ssl", false);
+        this.MYSQL_ALLOW_PUBLIC_KEY_RETRIEVAL = this.getBoolean("mysql-allow-public-key-retrieval", false);
         this.DISABLE_WAL = this.getBoolean("disable-wal", false);
         this.HOVER_EVENTS = this.getBoolean("hover-events", true);
         this.DATABASE_LOCK = this.getBoolean("database-lock", true);
@@ -246,11 +293,11 @@ public class Config {
         this.CLICKHOUSE_HOST = this.getString("clickhouse-host");
         int clickHousePort = this.getInt("clickhouse-port", 8123);
         this.CLICKHOUSE_PORT = (clickHousePort < 1 || clickHousePort > 65535) ? 8123 : clickHousePort;
-        this.CLICKHOUSE_CONSUMER_DELAY = Math.max(500,
-                this.getInt("clickhouse-consumer-delay", 2500));
+        this.CLICKHOUSE_CONSUMER_DELAY = Math.min(5000,
+                Math.max(250, this.getInt("clickhouse-consumer-delay", 2500)));
         this.CLICKHOUSE_DATABASE = this.getString("clickhouse-database");
-        this.CLICKHOUSE_USERNAME = this.getString("clickhouse-username");
-        this.CLICKHOUSE_PASSWORD = this.getString("clickhouse-password");
+        this.CLICKHOUSE_USERNAME = this.getCredentialString("clickhouse-username");
+        this.CLICKHOUSE_PASSWORD = this.getCredentialString("clickhouse-password");
         this.CLICKHOUSE_TLS = this.getBoolean("clickhouse-tls");
         this.MYSQL = this.getBoolean("use-mysql");
         this.PREFIX = this.getString("table-prefix");
@@ -258,14 +305,18 @@ public class Config {
         int mysqlPort = this.getInt("mysql-port", 3306);
         this.MYSQL_PORT = (mysqlPort < 1 || mysqlPort > 65535) ? 3306 : mysqlPort;
         this.MYSQL_DATABASE = this.getString("mysql-database");
-        this.MYSQL_USERNAME = this.getString("mysql-username");
-        this.MYSQL_PASSWORD = this.getString("mysql-password");
+        this.MYSQL_USERNAME = this.getCredentialString("mysql-username");
+        this.MYSQL_PASSWORD = this.getCredentialString("mysql-password");
         this.DUCKDB_MEMORY_LIMIT = this.getString("duckdb-memory-limit");
         this.DUCKDB_THREADS = this.getInt("duckdb-threads", 3);
         this.DUCKDB_MAX_TEMP_DIRECTORY_SIZE = this.getString("duckdb-max-temp-directory-size");
-        this.DUCKDB_CONSUMER_DELAY = Math.max(500,
-                this.getInt("duckdb-consumer-delay", 2500));
+        this.DUCKDB_CONSUMER_DELAY = Math.min(5000,
+                Math.max(500, this.getInt("duckdb-consumer-delay", 2500)));
+        this.DUCKDB_FILE = this.getString("duckdb-file", "database.duckdb");
         this.SQLITE_DATABASE = this.getString("sqlite-database");
+        this.SQLITE_FILE = this.getStringAny("", "sqlite-file", "sqlite-database");
+        this.SQLITE_CHECKPOINT_INTERVAL_SECONDS = Math.max(0,
+                this.getInt("sqlite-checkpoint-interval-seconds", 30));
         this.LANGUAGE = this.getString("language");
         this.AUTO_PURGE = this.getString("auto-purge");
         this.AUTO_PURGE_TIME = this.getString("auto-purge-time");
@@ -275,6 +326,7 @@ public class Config {
         this.VERBOSE = this.getBoolean("verbose");
         this.DEFAULT_RADIUS = this.getInt("default-radius");
         this.MAX_RADIUS = this.getInt("max-radius");
+        this.LOOKUP_ROWS = clampLookupRows(this.getInt("lookup-rows", DEFAULT_LOOKUP_ROWS));
         this.ROLLBACK_ITEMS = this.getBoolean("rollback-items");
         this.ROLLBACK_ENTITIES = this.getBoolean("rollback-entities");
         this.SKIP_GENERIC_DATA = this.getBoolean("skip-generic-data");
@@ -303,6 +355,7 @@ public class Config {
         this.LAVA_FLOW = this.getBoolean("lava-flow");
         this.LIQUID_TRACKING = this.getBoolean("liquid-tracking");
         this.ITEM_TRANSACTIONS = this.getBoolean("item-transactions");
+        this.CONTAINER_TRANSACTIONS = this.getBooleanAny(true, "container-transactions", "item-transactions");
         this.ITEM_DROPS = this.getBoolean("item-drops");
         this.ITEM_PICKUPS = this.getBoolean("item-pickups");
         this.HOPPER_TRANSACTIONS = this.getBoolean("hopper-transactions");
@@ -310,7 +363,8 @@ public class Config {
         this.PLAYER_MESSAGES = this.getBoolean("player-messages");
         this.PLAYER_COMMANDS = this.getBoolean("player-commands");
         this.PLAYER_SESSIONS = this.getBoolean("player-sessions");
-        this.USERNAME_CHANGES = this.getBoolean("username-changes");
+        this.PLAYER_USERNAMES = this.getBooleanAny(true, "player-usernames", "username-changes");
+        this.USERNAME_CHANGES = this.PLAYER_USERNAMES;
         this.WORLDEDIT = this.getBoolean("worldedit");
     }
 
@@ -323,13 +377,166 @@ public class Config {
         return global;
     }
 
+    public static Set<String> usedKeys() {
+        final Set<String> keys = new LinkedHashSet<>(DEFAULT_VALUES.size() + HIDDEN_KEYS.size());
+        for (final String key : DEFAULT_VALUES.keySet()) {
+            keys.add(normalizeKey(key));
+        }
+        for (final String key : HIDDEN_KEYS) {
+            keys.add(normalizeKey(key));
+        }
+        return Collections.unmodifiableSet(keys);
+    }
+
+    private static String normalizeKey(final String key) {
+        return key == null ? "" : key.strip().toLowerCase(Locale.ROOT);
+    }
+
+    private static String normalizeWorldKey(final String key) {
+        return normalizeKey(key);
+    }
+
+    private static boolean isBlank(final String value) {
+        return value == null || value.isBlank();
+    }
+
+    static boolean parseBoolean(final String raw, final boolean defaultValue) {
+        if (isBlank(raw)) {
+            return defaultValue;
+        }
+        final String normalized = raw.strip().toLowerCase(Locale.ROOT);
+        return normalized.equals("true")
+                || normalized.equals("t")
+                || normalized.equals("1")
+                || normalized.equals("yes")
+                || normalized.equals("y");
+    }
+
+    String getRawOption(final String key) {
+        return this.config.get(normalizeKey(key));
+    }
+
     // returns a world specific config if it exists, otherwise the global config
     public static Config getConfig(final World world) {
-        return getConfig(world.getName());
+        if (world == null || (CONFIG_BY_WORLD_NAME.isEmpty() && EXACT_CONFIG_BY_WORLD_NAME.isEmpty())) {
+            return getGlobal();
+        }
+
+        final Config byName = findConfig(world.getName());
+        if (byName != null) {
+            return byName;
+        }
+
+        if (world instanceof Keyed) {
+            try {
+                final NamespacedKey worldKey = ((Keyed) world).getKey();
+                if (worldKey != null) {
+                    final Config byKey = findConfig(worldKey.toString());
+                    if (byKey != null) {
+                        return byKey;
+                    }
+                }
+            }
+            catch (RuntimeException | LinkageError ignored) {
+            }
+        }
+
+        return getGlobal();
+    }
+
+    public static int clampLookupRows(final int rows) {
+        return Math.max(MIN_LOOKUP_ROWS, Math.min(MAX_LOOKUP_ROWS, rows));
+    }
+
+    public int lookupRowsPerPage() {
+        if (this.LOOKUP_ROWS <= 0) {
+            return DEFAULT_LOOKUP_ROWS;
+        }
+        return Math.max(MIN_LOOKUP_ROWS, Math.min(MAX_LOOKUP_ROWS, this.LOOKUP_ROWS));
+    }
+
+    public static int lookupRows(final Config config) {
+        if (config == null || config.LOOKUP_ROWS <= 0) {
+            return DEFAULT_LOOKUP_ROWS;
+        }
+        return clampLookupRows(config.LOOKUP_ROWS);
+    }
+
+    public static int lookupRows(final World world) {
+        Config config = world != null ? getConfig(world) : null;
+        if (config == null) {
+            config = getGlobal();
+        }
+        return lookupRows(config);
     }
 
     public static Config getConfig(final String worldName) {
-        return CONFIG_BY_WORLD_NAME.getOrDefault(worldName, global);
+        final Config match = findConfig(worldName);
+        return match != null ? match : getGlobal();
+    }
+
+    private static Config findConfig(final String worldName) {
+        if (CONFIG_BY_WORLD_NAME.isEmpty() && EXACT_CONFIG_BY_WORLD_NAME.isEmpty()) {
+            return null;
+        }
+
+        final String key = normalizeWorldKey(worldName);
+        if (key.isEmpty()) {
+            return null;
+        }
+
+        final Config exactMatch = findConfigInMap(EXACT_CONFIG_BY_WORLD_NAME, worldName);
+        if (exactMatch != null) {
+            return exactMatch;
+        }
+
+        return findConfigInMap(CONFIG_BY_WORLD_NAME, key);
+    }
+
+    private static Config findConfigInMap(final Map<String, Config> configMap, final String key) {
+        if (configMap.isEmpty() || key == null || key.isEmpty()) {
+            return null;
+        }
+
+        final Config exactMatch = configMap.get(key);
+        if (exactMatch != null) {
+            return exactMatch;
+        }
+
+        final String sanitized = key.replace(':', '_');
+        if (!sanitized.equals(key)) {
+            final Config sanitizedMatch = configMap.get(sanitized);
+            if (sanitizedMatch != null) {
+                return sanitizedMatch;
+            }
+        }
+
+        final String slashSanitized = sanitized.replace('/', '_');
+        if (!slashSanitized.equals(sanitized)) {
+            final Config slashSanitizedMatch = configMap.get(slashSanitized);
+            if (slashSanitizedMatch != null) {
+                return slashSanitizedMatch;
+            }
+        }
+
+        final int namespaceSplit = key.indexOf(':');
+        if (namespaceSplit >= 0 && namespaceSplit + 1 < key.length()) {
+            final String stripped = key.substring(namespaceSplit + 1);
+            final Config strippedMatch = configMap.get(stripped);
+            if (strippedMatch != null) {
+                return strippedMatch;
+            }
+
+            final String strippedSlashSanitized = stripped.replace('/', '_');
+            if (!strippedSlashSanitized.equals(stripped)) {
+                final Config strippedSlashMatch = configMap.get(strippedSlashSanitized);
+                if (strippedSlashMatch != null) {
+                    return strippedSlashMatch;
+                }
+            }
+        }
+
+        return null;
     }
 
     public Config() {
@@ -340,27 +547,91 @@ public class Config {
         this.defaults = defaults;
     }
 
-    private String get(final String key) {
-        String configured = this.config.get(key);
-        if (configured == null) {
-            if (this.defaults == null) {
-                configured = DEFAULT_VALUES.get(key);
-            }
-            else {
-                configured = this.defaults.config.getOrDefault(key, DEFAULT_VALUES.get(key));
+    private String getOwnExactConfigured(final String normalizedKey) {
+        final String configured = this.config.get(normalizedKey);
+        return (configured == null || configured.isEmpty()) ? null : configured;
+    }
+
+    private String getExactConfigured(final String normalizedKey) {
+        final String configured = this.getOwnExactConfigured(normalizedKey);
+        if (configured != null) {
+            return configured;
+        }
+        return this.defaults != null ? this.defaults.getExactConfigured(normalizedKey) : null;
+    }
+
+    private String getCredentialString(final String key) {
+        final String normalizedKey = normalizeKey(key);
+        final String configured = this.getExactConfigured(normalizedKey);
+        if (configured != null) {
+            return configured;
+        }
+        final String defaultValue = DEFAULT_VALUES.get(normalizedKey);
+        return defaultValue != null ? defaultValue : "";
+    }
+
+    private String getOwnConfigured(final String normalizedKey) {
+        final String configured = this.config.get(normalizedKey);
+        return isBlank(configured) ? null : configured;
+    }
+
+    private String getConfigured(final String normalizedKey) {
+        final String configured = this.getOwnConfigured(normalizedKey);
+        if (configured != null) {
+            return configured;
+        }
+        return this.defaults != null ? this.defaults.getConfigured(normalizedKey) : null;
+    }
+
+    private String getAnyConfigured(final String primary, final String... aliases) {
+        final String primaryConfigured = this.getOwnConfigured(primary);
+        if (primaryConfigured != null) {
+            return primaryConfigured;
+        }
+        if (aliases != null) {
+            for (final String alias : aliases) {
+                final String aliasConfigured = this.getOwnConfigured(normalizeKey(alias));
+                if (aliasConfigured != null) {
+                    return aliasConfigured;
+                }
             }
         }
-        return configured;
+        return this.defaults != null ? this.defaults.getAnyConfigured(primary, aliases) : null;
+    }
+
+    private String get(final String key) {
+        final String normalizedKey = normalizeKey(key);
+        final String configured = this.getConfigured(normalizedKey);
+        return configured != null ? configured : DEFAULT_VALUES.get(normalizedKey);
     }
 
     private boolean getBoolean(final String key) {
-        final String configured = this.get(key);
-        return configured != null && configured.trim().equalsIgnoreCase("true");
+        return parseBoolean(this.get(key), false);
     }
 
     private boolean getBoolean(final String key, final boolean dfl) {
-        final String configured = this.get(key);
-        return configured == null ? dfl : configured.trim().equalsIgnoreCase("true");
+        return parseBoolean(this.get(key), dfl);
+    }
+
+    private boolean getBooleanAny(final boolean dfl, final String primaryKey, final String... aliases) {
+        final String primary = normalizeKey(primaryKey);
+        final String configured = this.getAnyConfigured(primary, aliases);
+        if (configured != null) {
+            return parseBoolean(configured, dfl);
+        }
+        final String primaryDefault = DEFAULT_VALUES.get(primary);
+        if (!isBlank(primaryDefault)) {
+            return parseBoolean(primaryDefault, dfl);
+        }
+        if (aliases != null) {
+            for (final String alias : aliases) {
+                final String aliasDefault = DEFAULT_VALUES.get(normalizeKey(alias));
+                if (!isBlank(aliasDefault)) {
+                    return parseBoolean(aliasDefault, dfl);
+                }
+            }
+        }
+        return dfl;
     }
 
     private int getInt(final String key) {
@@ -374,7 +645,7 @@ public class Config {
             return dfl;
         }
 
-        String trimmed = configured.trim();
+        String trimmed = configured.strip();
         if (trimmed.isEmpty()) {
             return dfl;
         }
@@ -388,8 +659,36 @@ public class Config {
     }
 
     private String getString(final String key) {
+        return this.getString(key, "");
+    }
+
+    private String getString(final String key, final String dfl) {
         final String configured = this.get(key);
-        return configured == null ? "" : configured;
+        if (isBlank(configured)) {
+            return dfl;
+        }
+        return configured.strip();
+    }
+
+    private String getStringAny(final String dfl, final String primaryKey, final String... aliases) {
+        final String primary = normalizeKey(primaryKey);
+        final String configured = this.getAnyConfigured(primary, aliases);
+        if (configured != null) {
+            return configured.strip();
+        }
+        final String primaryDefault = DEFAULT_VALUES.get(primary);
+        if (!isBlank(primaryDefault)) {
+            return primaryDefault.strip();
+        }
+        if (aliases != null) {
+            for (final String alias : aliases) {
+                final String aliasDefault = DEFAULT_VALUES.get(normalizeKey(alias));
+                if (!isBlank(aliasDefault)) {
+                    return aliasDefault.strip();
+                }
+            }
+        }
+        return dfl;
     }
 
     public void clearConfig() {
@@ -397,7 +696,7 @@ public class Config {
     }
 
     public boolean hasOption(String key) {
-        return this.config.containsKey(key);
+        return this.config.containsKey(normalizeKey(key));
     }
 
     public void loadDefaults() {
@@ -418,12 +717,15 @@ public class Config {
 
     private static Map<String, byte[]> loadFiles(String fileName) throws IOException {
         final CoreProtect plugin = CoreProtect.getInstance();
-        final File configFolder = plugin.getDataFolder();
+        return loadFiles(plugin.getDataFolder(), fileName);
+    }
+
+    static Map<String, byte[]> loadFiles(final File configFolder, final String fileName) throws IOException {
         if (!configFolder.exists()) {
             configFolder.mkdirs();
         }
 
-        final Map<String, byte[]> map = new HashMap<>();
+        final Map<String, byte[]> map = new LinkedHashMap<>();
         final File globalFile = new File(configFolder, fileName);
 
         if (globalFile.exists()) {
@@ -444,19 +746,30 @@ public class Config {
         }
 
         final File[] worldConfigFiles = configFolder.listFiles(
-                (File file) -> file.isFile() && file.getName().endsWith(".yml") && !file.getName().startsWith("."));
+                (File file) -> file.isFile() && !file.getName().startsWith(".") && file.getName().toLowerCase(Locale.ROOT).endsWith(".yml"));
         if (worldConfigFiles != null) {
+            Arrays.sort(worldConfigFiles, Comparator.comparing(File::getName));
             for (final File worldConfigFile : worldConfigFiles) {
                 final String name = worldConfigFile.getName();
-                if (name.equals(ConfigFile.CONFIG) || name.equals(ConfigFile.LANGUAGE)) {
+                if (name.equalsIgnoreCase(fileName) || name.equalsIgnoreCase(ConfigFile.CONFIG) || name.equalsIgnoreCase(ConfigFile.LANGUAGE)) {
                     continue;
                 }
 
-                map.put(name.substring(0, name.length() - ".yml".length()), Files.readAllBytes(worldConfigFile.toPath()));
+                final String rawWorldName = name.substring(0, name.length() - ".yml".length());
+                final String worldKey = normalizeWorldKey(rawWorldName);
+                if (worldKey.isEmpty() || worldKey.equals("config") || worldKey.equals("language")) {
+                    continue;
+                }
+
+                map.put(rawWorldName, Files.readAllBytes(worldConfigFile.toPath()));
             }
         }
 
         return map;
+    }
+
+    static void loadFromDirectory(final File configFolder) throws IOException {
+        applyParsedConfig(loadFiles(configFolder, ConfigFile.CONFIG));
     }
 
     // this should only be called on the main thread
@@ -496,7 +809,7 @@ public class Config {
         applyParsedConfig(data);
     }
 
-    private static void applyParsedConfig(final Map<String, byte[]> data) {
+    static void applyParsedConfig(final Map<String, byte[]> data) {
         final Config newGlobal = new Config();
         // we need to load global first since it is used for config defaults
         final byte[] defaultData = data.get("config");
@@ -512,10 +825,14 @@ public class Config {
             newGlobal.loadDefaults();
         }
 
+        final Map<String, Config> exactWorldConfigs = new HashMap<>();
         final Map<String, Config> worldConfigs = new HashMap<>();
-        for (final Map.Entry<String, byte[]> entry : data.entrySet()) {
-            final String worldName = entry.getKey();
-            if (worldName.equals("config")) {
+        final List<Map.Entry<String, byte[]>> sortedEntries = new ArrayList<>(data.entrySet());
+        sortedEntries.sort(Map.Entry.comparingByKey());
+        for (final Map.Entry<String, byte[]> entry : sortedEntries) {
+            final String rawWorldName = entry.getKey();
+            final String worldName = normalizeWorldKey(rawWorldName);
+            if (worldName.isEmpty() || worldName.equals("config")) {
                 continue;
             }
 
@@ -530,11 +847,14 @@ public class Config {
                 throw new RuntimeException(ex); // shouldn't happen
             }
 
-            worldConfigs.put(worldName, config);
+            exactWorldConfigs.put(rawWorldName, config);
+            worldConfigs.putIfAbsent(worldName, config);
         }
 
         global = newGlobal;
         // Replace entries instead of clearing first, so a configured world never reads the global config mid reload
+        EXACT_CONFIG_BY_WORLD_NAME.putAll(exactWorldConfigs);
+        EXACT_CONFIG_BY_WORLD_NAME.keySet().retainAll(exactWorldConfigs.keySet());
         CONFIG_BY_WORLD_NAME.putAll(worldConfigs);
         CONFIG_BY_WORLD_NAME.keySet().retainAll(worldConfigs.keySet());
     }

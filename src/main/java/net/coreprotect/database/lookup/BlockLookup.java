@@ -11,6 +11,8 @@ import net.coreprotect.language.Phrase;
 import net.coreprotect.language.Selector;
 import net.coreprotect.listener.channel.PluginChannelListener;
 import net.coreprotect.model.action.LookupActions;
+import net.coreprotect.model.lookup.InspectSessionStore;
+import net.coreprotect.model.lookup.LookupSession;
 import net.coreprotect.utility.*;
 import org.bukkit.Material;
 import org.bukkit.block.BlockState;
@@ -30,20 +32,33 @@ public class BlockLookup {
     }
 
     public static String performEntityLookup(String command, Statement statement, BlockState block, CommandSender commandSender, int page, int limit, UUID entityUuid) throws SQLException {
+        return performEntityLookup(command, statement, block, commandSender, page, limit, entityUuid, ConfigHandler.inspectSessionStore().generation());
+    }
+
+    public static String performEntityLookup(String command, Statement statement, BlockState block, CommandSender commandSender, int page, int limit, UUID entityUuid, long inspectGeneration) throws SQLException {
         Integer entitySpawnRowId = EntitySpawnStatement.findRowIdByUuid(statement.getConnection(), entityUuid);
         if (entitySpawnRowId == null) {
-            String name = commandSender.getName();
+            String name = ConfigHandler.sessionIdentity(commandSender);
             LookupThrottle.publish(name, () -> {
-                ConfigHandler.lookupType.remove(name);
+                if (!ConfigHandler.inspectSessionStore().removeIfCurrent(inspectGeneration, name)) {
+                    return;
+                }
+                if (!Integer.valueOf(LookupSession.STANDARD_LOOKUP).equals(ConfigHandler.lookupType.get(name))) {
+                    ConfigHandler.lookupType.remove(name);
+                }
                 ConfigHandler.lookupCommand.remove(name);
                 ConfigHandler.lookupPage.remove(name);
             });
             return Color.DARK_AQUA + "CoreProtect " + Color.WHITE + "- " + Phrase.build(Phrase.NO_DATA_LOCATION, Selector.FIRST);
         }
-        return performLookup(command, statement, block, commandSender, 0, page, limit, entitySpawnRowId);
+        return performLookup(command, statement, block, commandSender, 0, page, limit, entitySpawnRowId, inspectGeneration);
     }
 
     public static String performLookup(String command, Statement statement, BlockState block, CommandSender commandSender, int offset, int page, int limit, Integer entitySpawnRowId) {
+        return performLookup(command, statement, block, commandSender, offset, page, limit, entitySpawnRowId, ConfigHandler.inspectSessionStore().generation());
+    }
+
+    public static String performLookup(String command, Statement statement, BlockState block, CommandSender commandSender, int offset, int page, int limit, Integer entitySpawnRowId, long inspectGeneration) {
         String resultText = "";
 
         try {
@@ -72,7 +87,7 @@ public class BlockLookup {
                 String placedEntityPredicate = ConfigHandler.databaseType.isDuckDB()
                         ? "list_contains([" + placedEntityTypes + "],type)"
                         : "type IN(" + placedEntityTypes + ")";
-                String actionPredicate = "(action IN(0,1," + LookupActions.ENTITY_SPAWN + ") OR (action=" + LookupActions.ENTITY_KILL + " AND " + placedEntityPredicate + "))";
+                String actionPredicate = "(action IN(" + LookupActions.BLOCK_BREAK + "," + LookupActions.BLOCK_PLACE + "," + LookupActions.ENTITY_SPAWN + ") OR (action=" + LookupActions.ENTITY_KILL + " AND " + placedEntityPredicate + "))";
                 where = LocationQuery.predicate("wid", " = " + worldId) + " AND " + LocationQuery.predicate("x", " = " + x) + " AND " + LocationQuery.predicate("z", " = " + z) + " AND y = " + y + " AND " + actionPredicate + " AND time >= " + checkTime;
                 index = WorldUtils.getWidIndex("block");
             }
@@ -127,15 +142,15 @@ public class BlockLookup {
                         selector = Selector.SECOND;
                         tag = Color.RED + "-";
                     }
-                    else if (resultAction == 2 || resultAction == 3) {
+                    else if (resultAction == LookupActions.INTERACTION || resultAction == LookupActions.ENTITY_KILL) {
                         phrase = Phrase.LOOKUP_INTERACTION; // {clicked|killed}
-                        selector = (resultAction != 3 ? Selector.FIRST : Selector.SECOND);
-                        tag = (resultAction != 3 ? Color.WHITE + "-" : Color.RED + "-");
+                        selector = (resultAction != LookupActions.ENTITY_KILL ? Selector.FIRST : Selector.SECOND);
+                        tag = (resultAction != LookupActions.ENTITY_KILL ? Color.WHITE + "-" : Color.RED + "-");
                     }
                     else {
                         phrase = Phrase.LOOKUP_BLOCK; // {placed|broke}
-                        selector = (resultAction != 0 ? Selector.FIRST : Selector.SECOND);
-                        tag = (resultAction != 0 ? Color.GREEN + "+" : Color.RED + "-");
+                        selector = (resultAction != LookupActions.BLOCK_BREAK ? Selector.FIRST : Selector.SECOND);
+                        tag = (resultAction != LookupActions.BLOCK_BREAK ? Color.GREEN + "+" : Color.RED + "-");
                     }
 
                     String rbFormat = "";
@@ -144,20 +159,24 @@ public class BlockLookup {
                     }
 
                     String target;
-                    if (resultAction == 3 || resultAction == LookupActions.ENTITY_SPAWN) {
+                    String tooltipType;
+                    boolean entityRow = resultAction == LookupActions.ENTITY_KILL || resultAction == LookupActions.ENTITY_SPAWN;
+                    if (entityRow) {
                         target = EntityInteractionLookup.entityName(resultType);
+                        tooltipType = EntityInteractionLookup.entityTooltipType(resultType);
                     }
                     else {
                         target = MaterialUtils.getBlockDisplayName(resultType, resultData);
                         if (target.length() > 0 && !target.contains(":")) {
                             target = "minecraft:" + target.toLowerCase(Locale.ROOT);
                         }
-                    }
-                    if (target.length() > 0) {
-                        target = "" + target + "";
+                        String storedBlockName = MaterialUtils.getBlockName(resultType);
+                        tooltipType = ChatUtils.normalizeTooltipType(storedBlockName != null && !storedBlockName.isEmpty() ? storedBlockName : target);
                     }
 
                     target = InspectorLookup.displayTarget(target);
+                    String dataText = (!entityRow && resultData > 0) ? Integer.toString(resultData) : null;
+                    String tooltip = ChatUtils.buildDetailsTooltip(null, tooltipType, null, dataText, rbFormat.length() > 0);
 
                     String coordinateInfo = "";
                     if (entitySpawnRowId != null) {
@@ -169,7 +188,7 @@ public class BlockLookup {
                             coordinateInfo = ChatUtils.getCoordinateTooltip(originWorldId, originX, originY, originZ, Phrase.build(Phrase.LOOKUP_ENTITY_ORIGIN), true);
                         }
                     }
-                    resultTextBuilder.append(timeAgo + " " + tag + " ").append(Phrase.build(phrase, Color.DARK_AQUA + rbFormat + resultUser + Color.WHITE + rbFormat, Color.DARK_AQUA + rbFormat + target + Color.WHITE + coordinateInfo, selector)).append("\n");
+                    resultTextBuilder.append(timeAgo + " " + tag + " ").append(Phrase.build(phrase, Color.DARK_AQUA + rbFormat + resultUser + Color.WHITE + rbFormat, ChatUtils.createTooltip(Color.DARK_AQUA + rbFormat + target, tooltip) + Color.WHITE + coordinateInfo, selector)).append("\n");
                     PluginChannelListener.getInstance().sendData(commandSender, resultTime, phrase, selector, resultUser, target, -1, x, y, z, worldId, rbFormat, false, tag.contains("+"));
                 }
             }
@@ -197,9 +216,14 @@ public class BlockLookup {
                 }
             }
 
-            String name = commandSender.getName();
+            String name = ConfigHandler.sessionIdentity(commandSender);
             String history = x + "." + y + "." + z + "." + worldId + ".0." + limit + (entitySpawnRowId == null ? "" : "." + entitySpawnRowId);
+            long updatedAt = ConfigHandler.nextSessionTimestamp();
+            InspectSessionStore.InspectSession inspectSession = new InspectSessionStore.InspectSession(2, x, y, z, worldId, x, y, z, page, limit, entitySpawnRowId, history, updatedAt);
             LookupThrottle.publish(name, () -> {
+                if (!ConfigHandler.inspectSessionStore().putIfCurrent(inspectGeneration, name, inspectSession)) {
+                    return;
+                }
                 ConfigHandler.lookupPage.put(name, page);
                 ConfigHandler.lookupType.put(name, 2);
                 ConfigHandler.lookupCommand.put(name, history);

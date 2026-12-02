@@ -2,9 +2,11 @@ package net.coreprotect.command;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Objects;
 import java.util.Set;
 import java.util.stream.Collectors;
 
@@ -17,7 +19,8 @@ import org.bukkit.command.TabCompleter;
 import org.bukkit.entity.Player;
 import org.bukkit.util.StringUtil;
 
-import net.coreprotect.model.lookup.LookupSession;
+import net.coreprotect.model.lookup.InspectSessionStore;
+import net.coreprotect.model.lookup.LookupSessionStore;
 import net.coreprotect.command.parser.ActionParser;
 import net.coreprotect.command.parser.MaterialParser;
 import net.coreprotect.command.parser.ParserUtils;
@@ -26,14 +29,25 @@ import net.coreprotect.config.ConfigHandler;
 
 public class TabHandler implements TabCompleter {
 
-    // private static String[] COMMANDS = new String[] { "help", "inspect", "rollback", "restore", "lookup", "purge", "reload", "status", "near", "undo" }; // max 10!
     private static final String[] HELP = { "inspect", "i", "rollback", "restore", "lookup", "near", "page", "purge", "teleport", "tp", "status", "stats", "version",
             "params", "users", "time", "radius", "c:", "coord:", "coords:", "location:", "action", "include", "i:", "exclude", "filter" };
     private static final String[] PARAMS = new String[] { "user:", "time:", "radius:", "action:", "include:", "exclude:", "filter:", "#container" };
     private static final String[] ACTIONS = new String[] { "block", "+block", "-block", "click", "kill", "spawn", "+container", "-container", "container", "chat", "command", "+inventory", "-inventory", "inventory", "item", "+item", "-item", "sign", "session", "+session", "-session", "username" };
     private static final String[] NUMBERS = new String[] { "0", "1", "2", "3", "4", "5", "6", "7", "8", "9" };
     private static final String[] TIMES = new String[] { "w", "d", "h", "m", "s" };
+    private static final String[] MATERIAL_PREFIXES = {
+            "i:", "include:", "item:", "items:", "b:", "block:", "blocks:", "type:", "e:", "exclude:"
+    };
     private static volatile List<String> materials = null;
+    private final CommandRouter router;
+
+    public TabHandler() {
+        this(CommandRouter.createDefault());
+    }
+
+    TabHandler(CommandRouter router) {
+        this.router = Objects.requireNonNull(router, "router");
+    }
 
     @Override
     public List<String> onTabComplete(CommandSender sender, Command cmd, String label, String[] args) {
@@ -50,28 +64,33 @@ public class TabHandler implements TabCompleter {
         String lastArg = args.length > 1 ? args[args.length - 2].toLowerCase(Locale.ROOT).trim() : "";
 
         if (argument0.equals("help")) {
-            return args.length == 2 && sender.hasPermission("coreprotect.help") ? StringUtil.copyPartialMatches(currentArg, Arrays.asList(HELP), new ArrayList<>()) : null;
+            if (args.length == 2 && sender.hasPermission("coreprotect.help")) {
+                return StringUtil.copyPartialMatches(currentArg, getHelpTopics(sender), new ArrayList<>());
+            }
+            return Collections.emptyList();
         }
 
         ParamState paramState = getParamState(sender, args);
+        boolean fixedNear = argument0.equals("near") && !sender.hasPermission("coreprotect.lookup");
+        paramState.hasRadius |= fixedNear;
 
         // Handle param-specific completions
-        if (isActionParam(lastArg, currentArg) && hasLookupPermission(sender)) {
-            return handleActionParamCompletions(currentArg, lastArg);
+        if (isActionParam(lastArg, currentArg) && hasActionOrMaterialPermission(argument0, sender)) {
+            return handleActionParamCompletions(currentArg, lastArg, argument0);
         }
-        else if (isUserParam(lastArg, currentArg) && hasLookupPermission(sender)) {
+        else if (isUserParam(lastArg, currentArg) && hasLookupPermission(argument0, sender)) {
             return handleUserParamCompletions(currentArg);
         }
-        else if (isTimeParam(lastArg, currentArg) && hasTimePermission(sender)) {
+        else if (isTimeParam(lastArg, currentArg) && hasTimePermission(argument0, sender)) {
             return handleTimeParamCompletions(currentArg, lastArg);
         }
-        else if (isPageParam(currentArg) && hasPagePermission(sender)) {
+        else if (isPageParam(lastArg, currentArg) && hasPagePermission(sender)) {
             return handlePageParamCompletions(currentArg);
         }
-        else if (isRadiusParam(lastArg, currentArg) && hasRadiusPermission(sender)) {
+        else if (!fixedNear && isRadiusParam(lastArg, currentArg) && hasRadiusPermission(argument0, sender)) {
             return handleRadiusParamCompletions(currentArg, lastArg, argument0);
         }
-        else if (isMaterialParam(lastArg, currentArg) && hasLookupPermission(sender)) {
+        else if (isMaterialParam(lastArg, currentArg) && hasActionOrMaterialPermission(argument0, sender)) {
             return handleMaterialParamCompletions(currentArg, lastArg);
         }
         else if (args.length == 2) {
@@ -80,6 +99,10 @@ public class TabHandler implements TabCompleter {
         else if (args.length == 3 && argument0.equals("purge") && sender.hasPermission("coreprotect.purge")) {
             return handlePurgeThirdArgCompletions(args[1], args[2]);
         }
+        else if (args.length == 4 && argument0.equals("purge") && sender.hasPermission("coreprotect.purge")
+                && isBarePurgePrefix(args[1]) && isCompletedSpacedPurgeValue(args[1], args[2])) {
+            return handlePurgeThirdArgCompletions(args[1], args[3]);
+        }
         else if (hasLookupCommand(argument0, sender) && (!argument0.equals("l") && !argument0.equals("lookup") || !paramState.hasPage)) {
             return handleGenericLookupCompletions(argument0, currentArg, paramState);
         }
@@ -87,40 +110,87 @@ public class TabHandler implements TabCompleter {
         return Arrays.asList("");
     }
 
-    private List<String> getFirstLevelCompletions(CommandSender sender, String argument) {
-        String arg = argument.toLowerCase(Locale.ROOT);
-        List<String> completions = new ArrayList<>();
-
-        addCompletionIfPermitted(sender, "coreprotect.help", "help", completions);
-        addCompletionIfPermitted(sender, "coreprotect.inspect", "inspect", completions);
-        addCompletionIfPermitted(sender, "coreprotect.rollback", "rollback", completions);
-        addCompletionIfPermitted(sender, "coreprotect.restore", "restore", completions);
-        addCompletionIfPermitted(sender, "coreprotect.lookup", "lookup", completions);
-        addCompletionIfPermitted(sender, "coreprotect.purge", "purge", completions);
-        addCompletionIfPermitted(sender, "coreprotect.reload", "reload", completions);
-        addCompletionIfPermitted(sender, "coreprotect.status", "status", completions);
-        addCompletionIfPermitted(sender, "coreprotect.lookup.near", "near", completions);
-        addCompletionIfPermitted(sender, "coreprotect.restore", "undo", completions);
-
-        return StringUtil.copyPartialMatches(arg, completions, new ArrayList<>(completions.size()));
+    private List<String> getHelpTopics(CommandSender sender) {
+        List<String> topics = new ArrayList<>(HELP.length);
+        for (String topic : HELP) {
+            if (canViewHelpTopic(sender, topic)) {
+                topics.add(topic);
+            }
+        }
+        return topics;
     }
 
-    private void addCompletionIfPermitted(CommandSender sender, String permission, String completion, List<String> completions) {
-        if (sender.hasPermission(permission)) {
-            completions.add(completion);
+    private boolean canViewHelpTopic(CommandSender sender, String topic) {
+        switch (topic) {
+            case "inspect":
+            case "i":
+                return canUseSubcommand(sender, "inspect");
+            case "rollback":
+                return canUseSubcommand(sender, "rollback");
+            case "restore":
+                return canUseSubcommand(sender, "restore");
+            case "lookup":
+                return canUseSubcommand(sender, "lookup");
+            case "near":
+                return canUseSubcommand(sender, "near");
+            case "page":
+                return canUseSubcommand(sender, "page");
+            case "purge":
+                return canUseSubcommand(sender, "purge");
+            case "teleport":
+            case "tp":
+                return canUseSubcommand(sender, "teleport");
+            case "status":
+            case "stats":
+            case "version":
+                return canUseSubcommand(sender, "status");
+            case "filter":
+                return sender.hasPermission("coreprotect.lookup");
+            default:
+                return sender.hasPermission("coreprotect.lookup")
+                        || sender.hasPermission("coreprotect.rollback")
+                        || sender.hasPermission("coreprotect.restore")
+                        || sender.hasPermission("coreprotect.lookup.near");
         }
     }
 
-    private boolean hasLookupPermission(CommandSender sender) {
+    private boolean canUseSubcommand(CommandSender sender, String name) {
+        Subcommand subcommand = router.find(name);
+        return subcommand != null && subcommand.canUse(sender);
+    }
+
+    private List<String> getFirstLevelCompletions(CommandSender sender, String argument) {
+        String arg = argument.toLowerCase(Locale.ROOT);
+        List<String> completions = new ArrayList<>();
+        for (String name : router.subcommandNames()) {
+            Subcommand subcommand = router.find(name);
+            if (subcommand != null && subcommand.canUse(sender)) {
+                completions.add(name);
+            }
+        }
+        return StringUtil.copyPartialMatches(arg, completions, new ArrayList<>(completions.size()));
+    }
+
+    private boolean hasLookupPermission(String baseCommand, CommandSender sender) {
+        if (baseCommand.equals("near")) {
+            return sender.hasPermission("coreprotect.lookup.near");
+        }
+        if (baseCommand.equals("purge")) {
+            return false;
+        }
         return sender.hasPermission("coreprotect.lookup") || sender.hasPermission("coreprotect.rollback") || sender.hasPermission("coreprotect.restore");
     }
 
-    private boolean hasTimePermission(CommandSender sender) {
-        return hasLookupPermission(sender) || sender.hasPermission("coreprotect.purge");
+    private boolean hasActionOrMaterialPermission(String baseCommand, CommandSender sender) {
+        return hasLookupPermission(baseCommand, sender) || (baseCommand.equals("purge") && sender.hasPermission("coreprotect.purge"));
     }
 
-    private boolean hasRadiusPermission(CommandSender sender) {
-        return hasTimePermission(sender);
+    private boolean hasTimePermission(String baseCommand, CommandSender sender) {
+        return hasLookupPermission(baseCommand, sender) || (baseCommand.equals("purge") && sender.hasPermission("coreprotect.purge"));
+    }
+
+    private boolean hasRadiusPermission(String baseCommand, CommandSender sender) {
+        return hasTimePermission(baseCommand, sender);
     }
 
     private boolean hasPagePermission(CommandSender sender) {
@@ -128,7 +198,12 @@ public class TabHandler implements TabCompleter {
     }
 
     private boolean hasLookupCommand(String cmd, CommandSender sender) {
-        return (sender.hasPermission("coreprotect.lookup") && (cmd.equals("l") || cmd.equals("lookup"))) || (sender.hasPermission("coreprotect.rollback") && (cmd.equals("rollback") || cmd.equals("rb") || cmd.equals("ro"))) || (sender.hasPermission("coreprotect.restore") && (cmd.equals("restore") || cmd.equals("rs") || cmd.equals("re")));
+        return (sender.hasPermission("coreprotect.lookup") && (cmd.equals("l") || cmd.equals("lookup"))) || (sender.hasPermission("coreprotect.lookup.near") && cmd.equals("near")) || (sender.hasPermission("coreprotect.rollback") && (cmd.equals("rollback") || cmd.equals("rb") || cmd.equals("ro"))) || (sender.hasPermission("coreprotect.restore") && (cmd.equals("restore") || cmd.equals("rs") || cmd.equals("re")));
+    }
+
+    private static boolean isRollbackOrRestoreCommand(String cmd) {
+        return cmd.equals("rollback") || cmd.equals("rb") || cmd.equals("ro")
+                || cmd.equals("restore") || cmd.equals("rs") || cmd.equals("re");
     }
 
     private boolean isActionParam(String lastArg, String currentArg) {
@@ -145,8 +220,8 @@ public class TabHandler implements TabCompleter {
         return lastArg.equals("t:") || lastArg.equals("time:") || currentArg.startsWith("t:") || currentArg.startsWith("time:");
     }
 
-    private boolean isPageParam(String currentArg) {
-        return currentArg.startsWith("page:");
+    private boolean isPageParam(String lastArg, String currentArg) {
+        return currentArg.startsWith("page:") || (lastArg.equals("page:") && currentArg.indexOf(':') < 0);
     }
 
     private boolean isRadiusParam(String lastArg, String currentArg) {
@@ -154,7 +229,12 @@ public class TabHandler implements TabCompleter {
     }
 
     private boolean isMaterialParam(String lastArg, String currentArg) {
-        return lastArg.equals("i:") || lastArg.equals("include:") || lastArg.equals("item:") || lastArg.equals("items:") || lastArg.equals("b:") || lastArg.equals("block:") || lastArg.equals("blocks:") || currentArg.startsWith("i:") || currentArg.startsWith("include:") || currentArg.startsWith("item:") || currentArg.startsWith("items:") || currentArg.startsWith("b:") || currentArg.startsWith("block:") || currentArg.startsWith("blocks:") || lastArg.equals("e:") || lastArg.equals("exclude:") || currentArg.startsWith("e:") || currentArg.startsWith("exclude:");
+        for (String prefix : MATERIAL_PREFIXES) {
+            if (lastArg.equals(prefix) || currentArg.startsWith(prefix)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static class ParamState {
@@ -179,11 +259,10 @@ public class TabHandler implements TabCompleter {
         ParamState state = new ParamState();
         String senderName = sender.getName();
 
-        Integer lookupType = ConfigHandler.lookupType.get(senderName);
-        if (lookupType != null) {
-            state.pageLookup = lookupType == LookupSession.STANDARD_LOOKUP
-                    ? ConfigHandler.lookupSessions.containsKey(senderName) : ConfigHandler.lookupPage.containsKey(senderName);
-        }
+        LookupSessionStore.Session lookupSession = ConfigHandler.resolveLookupSession(senderName);
+        InspectSessionStore.InspectSession inspectSession = ConfigHandler.resolveInspectSession(senderName);
+        state.pageLookup = lookupSession != null
+                || (inspectSession != null && (inspectSession.page() > 0 || inspectSession.history() != null));
 
         for (int i = 1; i < args.length; i++) {
             String arg = ParserUtils.normalize(args[i]);
@@ -235,7 +314,7 @@ public class TabHandler implements TabCompleter {
         return state;
     }
 
-    private List<String> handleActionParamCompletions(String currentArg, String lastArg) {
+    private List<String> handleActionParamCompletions(String currentArg, String lastArg, String baseCommand) {
         String arg = "";
         String filter = lastArg;
 
@@ -246,8 +325,12 @@ public class TabHandler implements TabCompleter {
                 arg = split[1];
             }
         }
+        else {
+            filter = "";
+            arg = currentArg;
+        }
 
-        List<String> completions = new ArrayList<>(Arrays.asList(ACTIONS));
+        List<String> completions = baseCommand.equals("purge") ? new ArrayList<>(List.of("kill")) : new ArrayList<>(Arrays.asList(ACTIONS));
         for (int index = 0; index < completions.size(); index++) {
             completions.set(index, filter + completions.get(index));
         }
@@ -399,6 +482,10 @@ public class TabHandler implements TabCompleter {
             List<String> completions = new ArrayList<>(Arrays.asList("t:", "r:", "i:", "e:", "a:kill"));
             return StringUtil.copyPartialMatches(argument1, completions, new ArrayList<>(completions.size()));
         }
+        else if ((argument0.equals("inspect") || argument0.equals("i") || argument0.equals("inspector")) && sender.hasPermission("coreprotect.inspect")) {
+            List<String> completions = new ArrayList<>(Arrays.asList("on", "off"));
+            return StringUtil.copyPartialMatches(argument1, completions, new ArrayList<>(completions.size()));
+        }
         else if (hasLookupCommand(argument0, sender)) {
             List<String> completions = new ArrayList<>(filterParams(true, argument0, argument1, paramState));
             completions.addAll(Bukkit.getOnlinePlayers().stream().filter(player -> player.getName().toLowerCase(Locale.ROOT).startsWith(argument1)).map(Player::getName).collect(Collectors.toList()));
@@ -409,18 +496,58 @@ public class TabHandler implements TabCompleter {
     }
 
     private List<String> handlePurgeThirdArgCompletions(String arg1, String arg2) {
-        String argument1 = arg1.toLowerCase(Locale.ROOT);
+        String argument1 = ParserUtils.normalize(arg1);
         String argument2 = arg2.toLowerCase(Locale.ROOT);
 
-        if (argument1.startsWith("t:")) {
+        if (argument1.startsWith("t:") || argument1.startsWith("time:")) {
             List<String> completions = new ArrayList<>(Arrays.asList("r:", "i:", "e:", "a:kill"));
             return StringUtil.copyPartialMatches(argument2, completions, new ArrayList<>(completions.size()));
         }
-        else if (argument1.startsWith("r:") || argument1.startsWith("i:") || argument1.startsWith("e:") || argument1.startsWith("a:")) {
+        else if (argument1.startsWith("r:") || argument1.startsWith("radius:")
+                || argument1.startsWith("a:") || argument1.startsWith("action:")
+                || MaterialParser.stripIncludePrefix(argument1) != null
+                || MaterialParser.stripExcludePrefix(argument1) != null) {
             List<String> completions = new ArrayList<>(Arrays.asList("t:"));
             return StringUtil.copyPartialMatches(argument2, completions, new ArrayList<>(completions.size()));
         }
         return Arrays.asList("");
+    }
+
+    private static boolean isBarePurgePrefix(String arg) {
+        String normalized = ParserUtils.normalize(arg);
+        return normalized.equals("t:") || normalized.equals("time:")
+                || normalized.equals("r:") || normalized.equals("radius:")
+                || normalized.equals("a:") || normalized.equals("action:")
+                || "".equals(MaterialParser.stripIncludePrefix(normalized))
+                || "".equals(MaterialParser.stripExcludePrefix(normalized));
+    }
+
+    private static boolean isCompletedSpacedPurgeValue(String prefix, String value) {
+        String normalizedPrefix = ParserUtils.normalize(prefix);
+        String normalizedValue = ParserUtils.normalize(value);
+        if (normalizedValue.isEmpty() || normalizedValue.endsWith(",")
+                || "#worldedit".equals(normalizedValue) || "#we".equals(normalizedValue)) {
+            return false;
+        }
+        boolean isRadiusPrefix = normalizedPrefix.equals("r:") || normalizedPrefix.equals("radius:");
+        boolean isMaterialPrefix = MaterialParser.stripIncludePrefix(normalizedPrefix) != null
+                || MaterialParser.stripExcludePrefix(normalizedPrefix) != null;
+        if (CommandArguments.isLookupTerminator(normalizedValue)) {
+            if (isRadiusPrefix && "#global".equals(normalizedValue)) {
+                return true;
+            }
+            if (isMaterialPrefix && "#container".equals(normalizedValue)) {
+                return true;
+            }
+            return false;
+        }
+        if (normalizedValue.indexOf(':') < 0) {
+            return true;
+        }
+        if (isRadiusPrefix) {
+            return normalizedValue.startsWith("#");
+        }
+        return isMaterialPrefix;
     }
 
     private List<String> handleGenericLookupCompletions(String cmd, String currentArg, ParamState paramState) {
@@ -469,7 +596,7 @@ public class TabHandler implements TabCompleter {
                 params.add("#rolledback");
                 params.add("#restored");
             }
-            if (!state.hasPreview) {
+            if (!state.hasPreview && isRollbackOrRestoreCommand(lastArgument)) {
                 params.add("#preview");
             }
         }

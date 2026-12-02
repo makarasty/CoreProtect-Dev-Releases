@@ -11,8 +11,10 @@ import net.coreprotect.CoreProtect;
 import net.coreprotect.command.CommandHandler;
 import net.coreprotect.command.PurgeCommand;
 import net.coreprotect.command.TabHandler;
+import net.coreprotect.config.Config;
 import net.coreprotect.config.ConfigHandler;
 import net.coreprotect.consumer.Consumer;
+import net.coreprotect.database.DuckDBRecovery;
 import net.coreprotect.language.Language;
 import net.coreprotect.language.Phrase;
 import net.coreprotect.listener.ListenerHandler;
@@ -26,6 +28,7 @@ import net.coreprotect.utility.ChatUtils;
 import net.coreprotect.utility.Extensions;
 import net.coreprotect.utility.EntitySpawnTracking;
 import net.coreprotect.utility.ErrorReporter;
+import net.coreprotect.utility.VersionUtils;
 
 /**
  * Service responsible for plugin initialization tasks
@@ -46,23 +49,45 @@ public class PluginInitializationService {
      * @return true if initialization was successful, false otherwise
      */
     public static boolean initializePlugin(CoreProtect plugin) {
-        // Load language phrases
-        Language.loadPhrases();
-
-        // Capture primary-thread server port and cached license before startup checks
-        NetworkHandler.setServerPort(plugin.getServer().getPort());
-        NetworkHandler.loadCachedLicense();
-
-        // Perform version checks
-        boolean start = VersionCheckService.performVersionChecks();
-        if (!start) {
-            return false;
+        CoreProtectRuntime runtime = plugin != null ? plugin.getRuntime() : null;
+        if (runtime == null) {
+            runtime = CoreProtectRuntime.forPlugin(plugin);
         }
 
+        boolean start;
         try {
+            CoreProtectRuntime.bindActive(runtime);
+            ErrorReporter.enable();
+
+            // Load language phrases
+            Language.loadPhrases();
+
+            // Capture primary-thread server port and cached license before startup checks
+            NetworkHandler.setServerPort(plugin.getServer().getPort());
+            NetworkHandler.loadCachedLicense();
+
+            // Perform version checks
+            start = VersionCheckService.performVersionChecks();
+            if (!start) {
+                runtime.markEnableFailed();
+                ErrorReporter.abortOnStartupFailure();
+                CoreProtectRuntime.unbindActive(runtime);
+                return false;
+            }
+
+            if (!runtime.beginEnable()) {
+                runtime.markEnableFailed();
+                ErrorReporter.abortOnStartupFailure();
+                CoreProtectRuntime.unbindActive(runtime);
+                return false;
+            }
+
+            EntitySpawnTracking.clearSession();
+
             // Initialize core components
             PurgeCommand.resetShutdownCancellation();
             Consumer.initialize();
+            DuckDBRecovery.install(runtime);
 
             // Register commands
             registerCommands(plugin);
@@ -73,12 +98,33 @@ public class PluginInitializationService {
             // Initialize configuration
             start = ConfigHandler.performInitialization(true);
             if (start) {
+                runtime.markEnabled();
                 new ListenerHandler(plugin);
+            }
+            else {
+                EntitySpawnTracking.clearSession();
+                DuckDBRecovery.shutdown(runtime);
+                runtime.markEnableFailed();
+                ErrorReporter.abortOnStartupFailure();
+                CoreProtectRuntime.unbindActive(runtime);
             }
         }
         catch (Exception e) {
             ErrorReporter.report(e);
+            EntitySpawnTracking.clearSession();
+            DuckDBRecovery.shutdown(runtime);
+            runtime.markEnableFailed();
+            ErrorReporter.abortOnStartupFailure();
+            CoreProtectRuntime.unbindActive(runtime);
             return false;
+        }
+        catch (Error e) {
+            EntitySpawnTracking.clearSession();
+            DuckDBRecovery.shutdown(runtime);
+            runtime.markEnableFailed();
+            ErrorReporter.abortOnStartupFailure();
+            CoreProtectRuntime.unbindActive(runtime);
+            throw e;
         }
 
         if (start) {
@@ -154,7 +200,8 @@ public class PluginInitializationService {
      *            The CoreProtect plugin instance
      */
     private static void startBackgroundServices(CoreProtect plugin) {
-        // Start network handler
+        // Configure update check service and start network handler
+        UpdateCheckService.configure(Config.getGlobal().CHECK_UPDATES, VersionUtils.getPluginVersion());
         Scheduler.scheduleSyncDelayedTask(plugin, () -> {
             try {
                 NetworkHandler.startThread(new NetworkHandler(true, true));

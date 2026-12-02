@@ -9,15 +9,22 @@ import java.util.Locale;
 import org.bukkit.entity.EntityType;
 
 import net.coreprotect.config.ConfigHandler;
+import net.coreprotect.database.DatabaseType;
 import net.coreprotect.patch.Patch;
 import net.coreprotect.utility.ErrorReporter;
 
-public class __2_20_0 {
+public class __2_20_0 implements PatchScript {
 
-    protected static boolean patch(Statement statement) {
+    @Override
+    public String version() {
+        return "2.20.0";
+    }
+
+    @Override
+    public boolean apply(Statement statement, DatabaseType databaseType) {
         try {
             String prefix = ConfigHandler.prefix;
-            boolean mysql = ConfigHandler.databaseType.isMySQL();
+            boolean mysql = databaseType != null && databaseType.isMySQL();
             if (mysql) {
                 statement.executeUpdate("ALTER TABLE " + prefix + "command MODIFY message VARCHAR(16000), CONVERT TO CHARACTER SET utf8mb4");
                 if (!Patch.continuePatch()) {
@@ -25,17 +32,21 @@ public class __2_20_0 {
                 }
                 statement.executeUpdate("ALTER TABLE " + prefix + "chat MODIFY message VARCHAR(16000), CONVERT TO CHARACTER SET utf8mb4");
             }
-            LegacyPatchSchema.ensureColumn(statement, prefix + "sign", "data", mysql ? "TINYINT" : "INTEGER");
+            LegacyPatchSchema.ensureColumn(statement, databaseType, prefix + "sign", "data", mysql ? "TINYINT" : "INTEGER");
             if (!Patch.continuePatch()) {
                 return false;
             }
-            LegacyPatchTransaction.run(statement, () -> migrateSpawners(statement, prefix));
+            LegacyPatchTransaction.run(statement, databaseType, () -> migrateSpawners(statement, prefix));
             return ConfigHandler.loadEntities(statement);
         }
         catch (Exception e) {
             ErrorReporter.report(e);
             return false;
         }
+    }
+
+    protected static boolean patch(Statement statement) {
+        return new __2_20_0().apply(statement);
     }
 
     private static void migrateSpawners(Statement statement, String prefix) throws SQLException {

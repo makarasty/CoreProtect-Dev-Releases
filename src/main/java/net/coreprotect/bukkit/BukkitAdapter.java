@@ -26,6 +26,9 @@ import org.bukkit.block.Sign;
 import org.bukkit.block.data.BlockData;
 import org.bukkit.block.data.Directional;
 import org.bukkit.block.data.FaceAttachable;
+import org.bukkit.block.data.type.SeaPickle;
+import org.bukkit.block.data.type.Snow;
+import org.bukkit.block.data.type.TurtleEgg;
 import org.bukkit.entity.Arrow;
 import org.bukkit.entity.AbstractArrow;
 import org.bukkit.entity.Boat;
@@ -50,10 +53,13 @@ import org.bukkit.inventory.meta.PotionMeta;
 import org.bukkit.potion.PotionData;
 import org.bukkit.potion.PotionEffect;
 import org.bukkit.potion.PotionType;
+import org.bukkit.util.Vector;
 
 import net.coreprotect.config.ConfigHandler;
 import net.coreprotect.utility.AdapterMethods;
+import net.coreprotect.utility.AdapterRegistry;
 import net.coreprotect.utility.BlockUtils;
+import net.coreprotect.utility.MinecraftVersion;
 
 /**
  * Base adapter implementation for Bukkit API compatibility.
@@ -87,11 +93,7 @@ public class BukkitAdapter implements BukkitInterface {
     }
 
     public static int getAdapterVersion(int major, int minor, int patch) {
-        if (major == 1) {
-            return minor == 21 && patch >= 5 ? (minor * 1000) + patch : minor;
-        }
-
-        return (major * 10000) + (minor * 100) + patch;
+        return MinecraftVersion.toAdapterVersion(major, minor, patch);
     }
 
     /**
@@ -99,37 +101,21 @@ public class BukkitAdapter implements BukkitInterface {
      * This method should be called during plugin initialization.
      */
     public static void loadAdapter() {
-        int bukkitVersion = ConfigHandler.SERVER_VERSION;
-        if (bukkitVersion >= BUKKIT_V26_3) {
-            ADAPTER = new Bukkit_v26_3();
-        }
-        else if (bukkitVersion >= BUKKIT_V26_2) {
-            ADAPTER = new Bukkit_v26_2();
-        }
-        else if (bukkitVersion >= BUKKIT_V1_21_11) {
-            ADAPTER = new Bukkit_v1_21_11();
-        }
-        else if (bukkitVersion >= BUKKIT_V1_21_5) {
-            ADAPTER = new Bukkit_v1_21_5();
-        }
-        else if (bukkitVersion >= BUKKIT_V1_21) {
-            ADAPTER = new Bukkit_v1_21();
-        }
-        else if (bukkitVersion >= BUKKIT_V1_20) {
-            ADAPTER = new Bukkit_v1_20();
-        }
-        else if (bukkitVersion >= BUKKIT_V1_19) {
-            ADAPTER = new Bukkit_v1_19();
-        }
-        else if (bukkitVersion >= BUKKIT_V1_18) {
-            ADAPTER = new Bukkit_v1_18();
-        }
-        else if (bukkitVersion >= BUKKIT_V1_17) {
-            ADAPTER = new Bukkit_v1_17();
-        }
-        else {
-            ADAPTER = new BukkitAdapter();
-        }
+        ADAPTER = Registry.ADAPTERS.resolve(ConfigHandler.SERVER_VERSION);
+    }
+
+    private static final class Registry {
+        private static final AdapterRegistry<BukkitInterface> ADAPTERS = AdapterRegistry.<BukkitInterface>builder(BukkitAdapter::new)
+                .register(MinecraftVersion.of(26, 3), Bukkit_v26_3::new)
+                .register(MinecraftVersion.of(26, 2), Bukkit_v26_2::new)
+                .register(MinecraftVersion.of(1, 21, 11), Bukkit_v1_21_11::new)
+                .register(MinecraftVersion.of(1, 21, 5), Bukkit_v1_21_5::new)
+                .register(MinecraftVersion.of(1, 21), Bukkit_v1_21::new)
+                .register(MinecraftVersion.of(1, 20), Bukkit_v1_20::new)
+                .register(MinecraftVersion.of(1, 19), Bukkit_v1_19::new)
+                .register(MinecraftVersion.of(1, 18), Bukkit_v1_18::new)
+                .register(MinecraftVersion.of(1, 17), Bukkit_v1_17::new)
+                .build();
     }
 
     // -------------------- Basic data conversion methods --------------------
@@ -385,6 +371,12 @@ public class BukkitAdapter implements BukkitInterface {
                 return Material.STRING;
             case BAMBOO_SAPLING:
                 return Material.BAMBOO;
+            case KELP_PLANT:
+                return Material.KELP;
+            case TWISTING_VINES_PLANT:
+                return Material.TWISTING_VINES;
+            case WEEPING_VINES_PLANT:
+                return Material.WEEPING_VINES;
             default:
                 return material;
         }
@@ -453,6 +445,79 @@ public class BukkitAdapter implements BukkitInterface {
         }
 
         return true; // unvalidated attachments default to true
+    }
+
+    @Override
+    public boolean isReplaceable(Block block) {
+        return isBasicReplaceable(block);
+    }
+
+    public static boolean isBasicReplaceable(Block block) {
+        if (block == null) {
+            return false;
+        }
+        Material type = block.getType();
+        if (BlockUtils.isAir(type) || block.isLiquid()) {
+            return true;
+        }
+        BlockData blockData = block.getBlockData();
+        if (type == Material.SNOW && blockData instanceof Snow) {
+            return ((Snow) blockData).getLayers() == 1;
+        }
+        return isFallbackReplaceableMaterial(type);
+    }
+
+    private static boolean isFallbackReplaceableMaterial(Material type) {
+        if (type == null) {
+            return false;
+        }
+        switch (type.name()) {
+            case "GRASS":
+            case "SHORT_GRASS":
+            case "TALL_GRASS":
+            case "FERN":
+            case "LARGE_FERN":
+            case "DEAD_BUSH":
+            case "VINE":
+            case "GLOW_LICHEN":
+            case "SEAGRASS":
+            case "TALL_SEAGRASS":
+            case "FIRE":
+            case "SOUL_FIRE":
+            case "CRIMSON_ROOTS":
+            case "WARPED_ROOTS":
+            case "NETHER_SPROUTS":
+            case "HANGING_ROOTS":
+            case "LIGHT":
+            case "BUBBLE_COLUMN":
+            case "STRUCTURE_VOID":
+            case "SHORT_DRY_GRASS":
+            case "TALL_DRY_GRASS":
+            case "LEAF_LITTER":
+            case "BUSH":
+            case "FIREFLY_BUSH":
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    @Override
+    public Vector getClickedPosition(PlayerInteractEvent event) {
+        return null;
+    }
+
+    @Override
+    public boolean canIncrementBlockCount(BlockData blockData) {
+        if (blockData instanceof SeaPickle) {
+            SeaPickle pickle = (SeaPickle) blockData;
+            return pickle.getPickles() < pickle.getMaximumPickles();
+        }
+        if (blockData instanceof TurtleEgg) {
+            TurtleEgg egg = (TurtleEgg) blockData;
+            return egg.getEggs() < egg.getMaximumEggs();
+        }
+        return false;
     }
 
     @Override

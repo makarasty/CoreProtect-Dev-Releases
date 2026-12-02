@@ -18,6 +18,8 @@ import net.coreprotect.listener.block.BlockPistonListener;
 import net.coreprotect.listener.block.BlockPlaceListener;
 import net.coreprotect.listener.block.BlockSpreadListener;
 import net.coreprotect.listener.block.CampfireStartListener;
+import net.coreprotect.listener.block.CrafterCraftListener;
+import net.coreprotect.listener.block.FurnaceListener;
 import net.coreprotect.listener.block.TNTPrimeListener;
 import net.coreprotect.listener.block.TNTPrimeUtil;
 import net.coreprotect.listener.channel.PluginChannelHandshakeListener;
@@ -28,6 +30,7 @@ import net.coreprotect.listener.entity.EntityChangeBlockListener;
 import net.coreprotect.listener.entity.EntityDamageByBlockListener;
 import net.coreprotect.listener.entity.EntityDamageByEntityListener;
 import net.coreprotect.listener.entity.EntityDeathListener;
+import net.coreprotect.listener.entity.EntityEnterBlockListener;
 import net.coreprotect.listener.entity.EntityExplodeListener;
 import net.coreprotect.listener.entity.EntityInteractListener;
 import net.coreprotect.listener.entity.EntityPlaceListener;
@@ -42,6 +45,7 @@ import net.coreprotect.listener.entity.HangingBreakListener;
 import net.coreprotect.listener.entity.HangingPlaceListener;
 import net.coreprotect.listener.entity.VehicleDamageListener;
 import net.coreprotect.listener.entity.VehicleDestroyListener;
+import net.coreprotect.listener.entity.VehicleMoveListener;
 import net.coreprotect.listener.entity.TrackedEntityRemoveListener;
 import net.coreprotect.listener.entity.TrackedEntityTeleportListener;
 import net.coreprotect.listener.player.ArmorStandManipulateListener;
@@ -71,7 +75,9 @@ import net.coreprotect.listener.world.PortalCreateListener;
 import net.coreprotect.listener.world.StructureGrowListener;
 import net.coreprotect.paper.listener.BlockPreDispenseListener;
 import net.coreprotect.paper.listener.CopperGolemChestListener;
+import net.coreprotect.paper.listener.CopperGolemSortListener;
 import net.coreprotect.paper.listener.CushionListener;
+import net.coreprotect.paper.listener.EntityMoveListener;
 import net.coreprotect.paper.listener.FlowerPotManipulateListener;
 import net.coreprotect.listener.player.FlowerPotListener;
 import net.coreprotect.paper.listener.LegacyTNTPrimeListener;
@@ -96,7 +102,15 @@ public final class ListenerHandler {
 
         try {
             Class.forName("io.papermc.paper.event.entity.ItemTransportingEntityValidateTargetEvent"); // Paper 1.21.10+
-            pluginManager.registerEvents(new CopperGolemChestListener(plugin), plugin);
+            CopperGolemChestListener copperGolemChestListener = new CopperGolemChestListener(plugin);
+            pluginManager.registerEvents(copperGolemChestListener, plugin);
+            try {
+                Class.forName("io.papermc.paper.event.entity.ItemTransportingEntitySortEvent"); // Paper 26.3+
+                pluginManager.registerEvents(new CopperGolemSortListener(copperGolemChestListener), plugin);
+            }
+            catch (Exception | LinkageError ignored) {
+                // ItemTransportingEntitySortEvent is unavailable before Paper 26.3.
+            }
         }
         catch (Exception | LinkageError e) {
             // Ignore registration failures to remain compatible with older servers.
@@ -128,6 +142,14 @@ public final class ListenerHandler {
         pluginManager.registerEvents(new BlockPistonListener(), plugin);
         pluginManager.registerEvents(new BlockPlaceListener(), plugin);
         pluginManager.registerEvents(new BlockSpreadListener(), plugin);
+        pluginManager.registerEvents(new FurnaceListener(), plugin);
+        try {
+            Class.forName("org.bukkit.event.block.CrafterCraftEvent"); // Bukkit 1.21+
+            pluginManager.registerEvents(new CrafterCraftListener(), plugin);
+        }
+        catch (Exception | LinkageError ignored) {
+            // CrafterCraftEvent is unavailable on older Bukkit versions.
+        }
         try {
             Class.forName("org.bukkit.event.block.CampfireStartEvent"); // Bukkit 1.20+
             pluginManager.registerEvents(new CampfireStartListener(), plugin);
@@ -158,6 +180,7 @@ public final class ListenerHandler {
         pluginManager.registerEvents(new EntityDamageByBlockListener(), plugin);
         pluginManager.registerEvents(new EntityDamageByEntityListener(), plugin);
         pluginManager.registerEvents(new EntityDeathListener(), plugin);
+        pluginManager.registerEvents(new EntityEnterBlockListener(), plugin);
         pluginManager.registerEvents(new EntityExplodeListener(), plugin);
         pluginManager.registerEvents(new EntityInteractListener(), plugin);
         pluginManager.registerEvents(new EntityPlaceListener(), plugin);
@@ -170,7 +193,15 @@ public final class ListenerHandler {
         pluginManager.registerEvents(new HangingBreakByEntityListener(), plugin);
         pluginManager.registerEvents(new VehicleDamageListener(), plugin);
         pluginManager.registerEvents(new VehicleDestroyListener(), plugin);
+        pluginManager.registerEvents(new VehicleMoveListener(), plugin);
         pluginManager.registerEvents(new TrackedEntityTeleportListener(), plugin);
+        try {
+            Class.forName("io.papermc.paper.event.entity.EntityMoveEvent");
+            pluginManager.registerEvents(new EntityMoveListener(), plugin);
+        }
+        catch (Exception | LinkageError ignored) {
+            // EntityMoveEvent is unavailable on non-Paper servers.
+        }
         try {
             Class.forName("org.bukkit.event.world.EntitiesUnloadEvent");
             pluginManager.registerEvents(new EntityChunkListener(), plugin);

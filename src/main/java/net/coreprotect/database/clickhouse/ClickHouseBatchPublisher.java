@@ -8,14 +8,13 @@ import java.sql.SQLDataException;
 import java.sql.SQLException;
 import java.sql.SQLNonTransientConnectionException;
 import java.sql.SQLNonTransientException;
-import java.util.Collections;
-import java.util.IdentityHashMap;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Set;
+import java.util.UUID;
 import java.util.function.Supplier;
 
 import net.coreprotect.consumer.Consumer;
+import net.coreprotect.utility.Throwables;
 
 import com.clickhouse.client.api.ServerException;
 
@@ -34,6 +33,7 @@ final class ClickHouseBatchPublisher {
     private final ClickHouseNativeClient nativeClient;
     private final ClickHouseWriterRegistration writerRegistration;
     private final String eventTable;
+    private final String receiptTable;
 
     ClickHouseBatchPublisher(ClickHouseJdbc jdbc, ClickHouseNativeClient nativeClient, ClickHouseWriterRegistration writerRegistration, String database, String prefix) {
         this.jdbc = Objects.requireNonNull(jdbc, "jdbc");
@@ -41,6 +41,7 @@ final class ClickHouseBatchPublisher {
         this.writerRegistration = Objects.requireNonNull(writerRegistration, "writerRegistration");
         String validatedPrefix = ClickHouseIdentifiers.requirePrefix(prefix);
         eventTable = ClickHouseIdentifiers.qualified(database, validatedPrefix, "event_data");
+        receiptTable = ClickHouseIdentifiers.qualified(database, validatedPrefix, "publication_receipt");
     }
 
     ClickHouseBatchReceipt publish(ClickHouseWriteBatch batch) throws SQLException {
@@ -69,28 +70,86 @@ final class ClickHouseBatchPublisher {
     }
 
     private void publishPartition(ClickHouseWriteBatch batch, ClickHouseBatchReceipt receipt, int partitionId, int expectedRowCount) throws SQLException {
-        boolean firstPartitionAttempt = !batch.wasPublicationAttempted();
-        try {
-            publishWithRetry("ClickHouse batch partition " + partitionId, () -> {
-                writerRegistration.verifyOwned();
-                InputStream rows = batch.openRows(partitionId);
-                batch.markPublicationAttempted();
-                nativeClient.insert(eventTable, ClickHouseSchema.EVENT_COLUMNS, rows, batch.getIdentity(), "records_" + partitionId);
-            }, () -> {
-                ReceiptStatus status = readReceiptStatus(batch.getIdentity(), partitionId);
+        String operation = "ClickHouse batch partition " + partitionId;
+        SQLException failure = null;
+        boolean checkAttempted = batch.isPartitionAttempted(partitionId);
+        for (int attempt = 1; ; attempt++) {
+            requirePublicationAllowed("publishing " + operation, failure);
+            writerRegistration.verifyWriteOwnership();
+            if (checkAttempted) {
+                ReceiptStatus status = readStatus(operation, () -> readReceiptStatus(batch.getIdentity(), partitionId));
                 if (status.matches(receipt, expectedRowCount)) {
-                    return Reconciliation.COMPLETE;
+                    batch.markPartitionPublished(partitionId);
+                    return;
                 }
-                return status.isEmpty() ? Reconciliation.RETRY : Reconciliation.CONFLICT;
-            }, () -> conflict(receipt, partitionId));
-        }
-        catch (DefiniteRejectionException exception) {
-            if (firstPartitionAttempt) {
-                batch.markPublicationDefinitelyRejected();
+                if (!status.isEmpty()) {
+                    throw conflict(receipt, partitionId);
+                }
+                if (!batch.isPartitionConfirmed(partitionId)) {
+                    requireCommittedData(batch.getIdentity(), partitionId, expectedRowCount);
+                    batch.markPartitionConfirmed(partitionId);
+                }
+                checkAttempted = false;
             }
-            throw exception;
+            boolean firstDataAttempt = !batch.hasAttemptedPublication() && !batch.isPartitionConfirmed(partitionId);
+            try {
+                if (!batch.isPartitionConfirmed(partitionId)) {
+                    InputStream rows = batch.openRows(partitionId);
+                    batch.markPartitionAttempted(partitionId);
+                    nativeClient.insert(eventTable, ClickHouseSchema.EVENT_COLUMNS, rows, batch.getIdentity(), "records_" + partitionId);
+                    batch.markPartitionConfirmed(partitionId);
+                }
+                writeReceipt(batch.getIdentity(), partitionId, expectedRowCount);
+                batch.markPartitionPublished(partitionId);
+                return;
+            }
+            catch (ClickHouseWriterRegistration.OwnershipException | ClickHouseCatalogLock.OwnershipException exception) {
+                throw exception;
+            }
+            catch (SQLException exception) {
+                failure = exception;
+            }
+
+            ReceiptStatus status;
+            try {
+                status = readStatus(operation, () -> readReceiptStatus(batch.getIdentity(), partitionId));
+            }
+            catch (SQLException reconciliationFailure) {
+                if (reconciliationFailure != failure) {
+                    reconciliationFailure.addSuppressed(failure);
+                }
+                throw reconciliationFailure;
+            }
+            if (status.matches(receipt, expectedRowCount)) {
+                batch.markPartitionPublished(partitionId);
+                return;
+            }
+            if (!status.isEmpty()) {
+                SQLException conflictFailure = conflict(receipt, partitionId);
+                conflictFailure.addSuppressed(failure);
+                throw conflictFailure;
+            }
+            if (attempt >= MAX_PUBLICATION_ATTEMPTS || isPermanent(failure)) {
+                if (firstDataAttempt && isServerAccessDenied(failure)) {
+                    batch.markPublicationDefinitelyRejected();
+                }
+                throw new SQLException(operation + " remained incomplete after " + attempt + " publication attempts", failure);
+            }
+            requirePublicationAllowed("republishing " + operation, failure);
+            if (!batch.isPartitionConfirmed(partitionId)) {
+                try {
+                    requireCommittedData(batch.getIdentity(), partitionId, expectedRowCount);
+                }
+                catch (SQLException committedDataFailure) {
+                    if (committedDataFailure != failure) {
+                        committedDataFailure.addSuppressed(failure);
+                    }
+                    throw committedDataFailure;
+                }
+                batch.markPartitionConfirmed(partitionId);
+            }
+            pauseBeforeRetry(attempt, "republishing " + operation);
         }
-        batch.markPartitionPublished(partitionId);
     }
 
     static void publishWithRetry(String operation, Insert insert, ReceiptReader receipt, Supplier<SQLException> conflict) throws SQLException {
@@ -101,7 +160,7 @@ final class ClickHouseBatchPublisher {
                 insert.execute();
                 return;
             }
-            catch (ClickHouseWriterRegistration.OwnershipException exception) {
+            catch (ClickHouseWriterRegistration.OwnershipException | ClickHouseCatalogLock.OwnershipException exception) {
                 throw exception;
             }
             catch (SQLException exception) {
@@ -110,7 +169,7 @@ final class ClickHouseBatchPublisher {
 
             Reconciliation status;
             try {
-                status = readStatus(operation, receipt);
+                status = readStatus(operation, receipt::read);
             }
             catch (SQLException reconciliationFailure) {
                 if (reconciliationFailure != publicationFailure) {
@@ -138,7 +197,7 @@ final class ClickHouseBatchPublisher {
         }
     }
 
-    private static Reconciliation readStatus(String operation, ReceiptReader receipt) throws SQLException {
+    private static <T> T readStatus(String operation, StatusReader<T> receipt) throws SQLException {
         SQLException failure = null;
         for (int attempt = 1; ; attempt++) {
             if (attempt > 1) {
@@ -149,6 +208,9 @@ final class ClickHouseBatchPublisher {
             }
             try {
                 return receipt.read();
+            }
+            catch (ClickHouseWriterRegistration.OwnershipException | ClickHouseCatalogLock.OwnershipException exception) {
+                throw exception;
             }
             catch (SQLException exception) {
                 failure = exception;
@@ -180,18 +242,85 @@ final class ClickHouseBatchPublisher {
         Reconciliation read() throws SQLException;
     }
 
+    @FunctionalInterface
+    private interface StatusReader<T> {
+        T read() throws SQLException;
+    }
+
     enum Reconciliation {
         COMPLETE, RETRY, CONFLICT
     }
 
-    private ReceiptStatus readReceiptStatus(ClickHouseBatchIdentity identity, int partitionId) throws SQLException {
-        String sql = "SELECT toString(batch_id),ifNull(amount,-1)"
+    private void requireCommittedData(ClickHouseBatchIdentity identity, int partitionId, int expectedRows) throws SQLException {
+        String batchId = identity.getBatchId().toString();
+        long sequence = identity.getBatchSequence();
+        String markerPredicate = "family='" + ClickHouseSchema.BATCH_RECEIPT_FAMILY + "'"
+                + " AND lookup_kind=0 AND wid=? AND x=0 AND z=0 AND time=0 AND rowid=? AND amount=? AND batch_id=toUUID(?)";
+        String sql = "SELECT count(),uniqExact(batch_ordinal),"
+                + "countIf(" + markerPredicate + "),"
+                + "countIf(NOT ((" + markerPredicate + ")"
+                + " OR (lookup_kind=0 AND family!='" + ClickHouseSchema.BATCH_RECEIPT_FAMILY + "' AND batch_id=toUUID(?))"
+                + " OR (lookup_kind IN(1,2) AND family IN(" + ClickHouseLookupIndex.FAMILIES + ") AND batch_id=toUUID(?))))"
                 + " FROM " + eventTable
-                + " WHERE family=? AND batch_sequence=? AND rowid=? AND wid=? AND x=0 AND z=0 AND lookup_kind=0"
-                + " GROUP BY batch_id,amount LIMIT 2";
+                + " WHERE dataset_id=toUUID(?) AND producer_id=toUUID(?) AND batch_sequence=? AND _partition_id=?";
         try (Connection connection = jdbc.openConnection(); PreparedStatement statement = connection.prepareStatement(sql)) {
-            statement.setString(1, ClickHouseSchema.BATCH_RECEIPT_FAMILY);
-            statement.setLong(2, identity.getBatchSequence());
+            statement.setInt(1, partitionId);
+            statement.setLong(2, sequence);
+            statement.setInt(3, expectedRows);
+            statement.setString(4, batchId);
+            statement.setInt(5, partitionId);
+            statement.setLong(6, sequence);
+            statement.setInt(7, expectedRows);
+            statement.setString(8, batchId);
+            statement.setString(9, batchId);
+            statement.setString(10, batchId);
+            statement.setString(11, identity.getDatasetId().toString());
+            statement.setString(12, identity.getProducerId().toString());
+            statement.setLong(13, sequence);
+            statement.setString(14, Integer.toString(partitionId));
+            try (ResultSet result = statement.executeQuery()) {
+                if (!result.next()) {
+                    throw new SQLException("ClickHouse did not return partition reconciliation data");
+                }
+                long totalRows = result.getLong(1);
+                if (totalRows == 0) {
+                    throw new SQLException("ClickHouse batch partition has no surviving commit evidence; refusing to replay an ambiguous insert for sequence "
+                            + sequence);
+                }
+                long uniqueOrdinals = result.getLong(2);
+                long matchingMarkers = result.getLong(3);
+                long unexpectedRows = result.getLong(4);
+                long nonMarkerRows = totalRows - matchingMarkers;
+                if (matchingMarkers != 1 || uniqueOrdinals != totalRows || unexpectedRows != 0 || nonMarkerRows > expectedRows) {
+                    throw new SQLException("ClickHouse batch partition contains partial or conflicting data for sequence " + sequence);
+                }
+            }
+        }
+    }
+
+    private void writeReceipt(ClickHouseBatchIdentity identity, int partitionId, int rowCount) throws SQLException {
+        String sql = "INSERT INTO " + receiptTable + " (dataset_id,producer_id,batch_sequence,batch_id,partition_id,row_count) VALUES (?,?,?,?,?,?)";
+        try (Connection connection = jdbc.openConnection()) {
+            writerRegistration.verifyWriteOwnership(connection);
+            try (PreparedStatement statement = connection.prepareStatement(sql)) {
+                statement.setObject(1, identity.getDatasetId());
+                statement.setObject(2, identity.getProducerId());
+                statement.setLong(3, identity.getBatchSequence());
+                statement.setObject(4, identity.getBatchId());
+                statement.setInt(5, partitionId);
+                statement.setInt(6, rowCount);
+                statement.executeUpdate();
+            }
+        }
+    }
+
+    private ReceiptStatus readReceiptStatus(ClickHouseBatchIdentity identity, int partitionId) throws SQLException {
+        String sql = "SELECT toString(batch_id),row_count FROM " + receiptTable
+                + " WHERE dataset_id=? AND producer_id=? AND batch_sequence=? AND partition_id=?"
+                + " GROUP BY batch_id,row_count LIMIT 2";
+        try (Connection connection = jdbc.openConnection(); PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setObject(1, identity.getDatasetId());
+            statement.setObject(2, identity.getProducerId());
             statement.setLong(3, identity.getBatchSequence());
             statement.setInt(4, partitionId);
             try (ResultSet resultSet = statement.executeQuery()) {
@@ -228,8 +357,7 @@ final class ClickHouseBatchPublisher {
     }
 
     private static boolean isPermanent(SQLException failure) {
-        Set<Throwable> visited = Collections.newSetFromMap(new IdentityHashMap<>());
-        for (Throwable cause = failure; cause != null && visited.add(cause); cause = cause.getCause()) {
+        return Throwables.anyMatch(failure, cause -> {
             if (cause instanceof SQLNonTransientException && !(cause instanceof SQLNonTransientConnectionException)) {
                 return true;
             }
@@ -240,21 +368,12 @@ final class ClickHouseBatchPublisher {
                 }
             }
             int code = cause instanceof ServerException ? ((ServerException) cause).getCode() : cause instanceof SQLException ? ((SQLException) cause).getErrorCode() : 0;
-            if (code == MEMORY_LIMIT_EXCEEDED || code == NOT_ENOUGH_SPACE || code == TOO_MANY_PARTS || code == ACCESS_DENIED) {
-                return true;
-            }
-        }
-        return false;
+            return code == MEMORY_LIMIT_EXCEEDED || code == NOT_ENOUGH_SPACE || code == TOO_MANY_PARTS || code == ACCESS_DENIED;
+        });
     }
 
     private static boolean isServerAccessDenied(SQLException failure) {
-        Set<Throwable> visited = Collections.newSetFromMap(new IdentityHashMap<>());
-        for (Throwable cause = failure; cause != null && visited.add(cause); cause = cause.getCause()) {
-            if (cause instanceof ServerException && ((ServerException) cause).getCode() == ACCESS_DENIED) {
-                return true;
-            }
-        }
-        return false;
+        return Throwables.anyMatch(failure, cause -> cause instanceof ServerException && ((ServerException) cause).getCode() == ACCESS_DENIED);
     }
 
     private static final class DefiniteRejectionException extends SQLException {

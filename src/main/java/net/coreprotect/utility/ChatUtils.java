@@ -9,7 +9,10 @@ import java.text.DecimalFormatSymbols;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
+import java.util.regex.Pattern;
 
 public class ChatUtils {
 
@@ -17,6 +20,8 @@ public class ChatUtils {
     private static final ThreadLocal<DecimalFormat> TIME_DECIMAL_FORMAT = ThreadLocal.withInitial(() -> new DecimalFormat("0.00", ROOT_DECIMAL_SYMBOLS));
     private static final ThreadLocal<DecimalFormat> COORDINATE_DECIMAL_FORMAT = ThreadLocal.withInitial(() -> new DecimalFormat("#.##", ROOT_DECIMAL_SYMBOLS));
     private static final DateTimeFormatter TIMESTAMP_FORMATTER = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss z", Locale.ROOT);
+    private static final Pattern HEX_FORMATTING_PATTERN = Pattern.compile("(?i)\u00A7x(?:\u00A7[0-9a-f]){6}");
+    private static final Pattern LEGACY_FORMATTING_PATTERN = Pattern.compile("(?i)\u00A7[0-9a-fk-orx]");
 
     private ChatUtils() {
         throw new IllegalStateException("Utility class");
@@ -199,6 +204,38 @@ public class ChatUtils {
         return message.append(Chat.COMPONENT_TAG_CLOSE).toString();
     }
 
+    public static String normalizeTooltipType(String typeName) {
+        if (typeName == null || typeName.isEmpty()) {
+            return null;
+        }
+        String normalized = typeName.toLowerCase(Locale.ROOT);
+        if ("unknown".equals(normalized)) {
+            return normalized;
+        }
+        return normalized.indexOf(':') >= 0 ? normalized : "minecraft:" + normalized;
+    }
+
+    public static String buildDetailsTooltip(String itemTooltip, String typeName, Integer slot, String dataText, boolean rolledBack) {
+        List<String> lines = new ArrayList<>();
+        if (itemTooltip != null && !itemTooltip.isEmpty()) {
+            lines.add(itemTooltip);
+        }
+        if (typeName != null && !typeName.isEmpty()) {
+            lines.add(Color.GREY + Phrase.build(Phrase.LOOKUP_TOOLTIP_TYPE, Color.WHITE + typeName));
+        }
+        if (slot != null && slot >= 0) {
+            lines.add(Color.GREY + Phrase.build(Phrase.LOOKUP_TOOLTIP_SLOT, Color.WHITE + slot));
+        }
+        if (dataText != null && !dataText.isEmpty()) {
+            String safeData = dataText.length() > 240 ? dataText.substring(0, 240) + "..." : dataText;
+            lines.add(Color.GREY + Phrase.build(Phrase.LOOKUP_TOOLTIP_DATA, Color.WHITE + safeData));
+        }
+        if (rolledBack) {
+            lines.add(Color.GREY + Phrase.build(Phrase.LOOKUP_TOOLTIP_ROLLED_BACK, Color.WHITE));
+        }
+        return String.join("\n", lines);
+    }
+
     public static String createGiveItemComponent(String phrase, String command, Integer itemId) {
         if (itemId == null) {
             return "";
@@ -214,5 +251,20 @@ public class ChatUtils {
 
     public static String filterComponent(boolean condition, String component) {
         return condition ? component : "";
+    }
+
+    public static String stripFormatting(String text) {
+        if (text == null || text.isEmpty()) {
+            return "";
+        }
+        String current = text;
+        while (true) {
+            String stripped = HEX_FORMATTING_PATTERN.matcher(current).replaceAll("");
+            stripped = LEGACY_FORMATTING_PATTERN.matcher(stripped).replaceAll("");
+            if (stripped.equals(current)) {
+                return stripped;
+            }
+            current = stripped;
+        }
     }
 }

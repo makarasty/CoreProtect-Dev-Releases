@@ -8,6 +8,7 @@ import org.bukkit.command.CommandSender;
 import org.bukkit.entity.Player;
 
 import net.coreprotect.bukkit.BukkitAdapter;
+import net.coreprotect.utility.Util;
 import net.coreprotect.utility.WorldUtils;
 
 /**
@@ -100,7 +101,8 @@ public class LocationParser {
      * @return The modified location
      */
     public static Location parseCoordinates(Location location, String[] inputArguments, int worldId) {
-        World targetWorld = worldId > 0 ? Bukkit.getWorld(WorldUtils.getWorldName(worldId)) : null;
+        String worldName = worldId > 0 ? WorldUtils.getWorldName(worldId) : null;
+        World targetWorld = (worldName != null && !worldName.isEmpty() && Bukkit.getServer() != null) ? Bukkit.getWorld(worldName) : null;
         int next = 0;
         for (int index = 1; index < inputArguments.length; index++) {
             String argument = ParserUtils.normalize(inputArguments[index]);
@@ -165,7 +167,7 @@ public class LocationParser {
             return y;
         }
         int worldMaxHeight = world.getMaxHeight() - 1;
-        int worldMinHeight = BukkitAdapter.ADAPTER.getMinHeight(world);
+        int worldMinHeight = BukkitAdapter.ADAPTER != null ? BukkitAdapter.ADAPTER.getMinHeight(world) : 0;
         if (y < worldMinHeight) {
             return worldMinHeight;
         }
@@ -246,15 +248,15 @@ public class LocationParser {
                         return new Integer[] { -1 };
                     }
                     else if (location != null) {
-                        Integer xmin = clampToInt((long) location.getBlockX() - r_x);
-                        Integer xmax = clampToInt((long) location.getBlockX() + r_x);
+                        Integer xmin = Util.clampCoordinate((long) location.getBlockX() - r_x);
+                        Integer xmax = Util.clampCoordinate((long) location.getBlockX() + r_x);
                         Integer ymin = null;
                         Integer ymax = null;
-                        Integer zmin = clampToInt((long) location.getBlockZ() - r_z);
-                        Integer zmax = clampToInt((long) location.getBlockZ() + r_z);
+                        Integer zmin = Util.clampCoordinate((long) location.getBlockZ() - r_z);
+                        Integer zmax = Util.clampCoordinate((long) location.getBlockZ() + r_z);
                         if (r_y > -1) {
-                            ymin = clampToInt((long) location.getBlockY() - r_y);
-                            ymax = clampToInt((long) location.getBlockY() + r_y);
+                            ymin = Util.clampCoordinate((long) location.getBlockY() - r_y);
+                            ymax = Util.clampCoordinate((long) location.getBlockY() + r_y);
                         }
                         int max = Math.max(r_x, Math.max(r_y, r_z));
                         radius = new Integer[] { max, xmin, xmax, ymin, ymax, zmin, zmax, 0 };
@@ -266,15 +268,5 @@ public class LocationParser {
             }
         }
         return next == 2 ? new Integer[] { -1 } : radius;
-    }
-
-    private static int clampToInt(long value) {
-        if (value > Integer.MAX_VALUE) {
-            return Integer.MAX_VALUE;
-        }
-        if (value < Integer.MIN_VALUE) {
-            return Integer.MIN_VALUE;
-        }
-        return (int) value;
     }
 }

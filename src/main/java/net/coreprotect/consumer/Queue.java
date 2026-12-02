@@ -136,19 +136,22 @@ public class Queue {
                 user[0] = StringUtils.normalizeUsername(user[0]);
             }
             data[0] = consumerId;
+            Object payload = detail == null ? object : new QueuePayload(object, detail);
             Consumer.consumerUsers.get(currentConsumer).put(consumerId, user);
-            Consumer.consumerObjects.get(currentConsumer).put(consumerId, detail == null ? object : new QueuePayload(object, detail));
+            Consumer.consumerObjects.get(currentConsumer).put(consumerId, payload);
             if (first) {
                 Consumer.consumer.get(currentConsumer).add(0, data);
             }
             else {
                 Consumer.consumer.get(currentConsumer).add(data);
             }
+            Consumer.registerConsumerRecord(currentConsumer, consumerId, data, user, payload, first);
             published = true;
         }
         finally {
             try {
                 if (!published) {
+                    Consumer.unregisterConsumerRecord(currentConsumer, data);
                     Consumer.consumer.get(currentConsumer).remove(data);
                     Consumer.consumerUsers.get(currentConsumer).remove(consumerId);
                     Consumer.consumerObjects.get(currentConsumer).remove(consumerId);
@@ -173,7 +176,11 @@ public class Queue {
     }
 
     public static void queueBlockBreak(String user, BlockState block, Material type, String blockData, int extraData) {
-        queueBlockBreak(user, block, type, blockData, null, extraData, 0);
+        queueBlockBreak(user, block, type, blockData, null, extraData, 0, null);
+    }
+
+    public static void queueBlockBreak(String user, BlockState block, Material type, String blockData, int extraData, String deferredArtName) {
+        queueBlockBreak(user, block, type, blockData, null, extraData, 0, deferredArtName);
     }
 
     protected static void queueBlockBreakValidate(final String user, final Block block, final BlockState blockState, final Material type, final String blockData, final int extraData, int ticks) {
@@ -190,10 +197,15 @@ public class Queue {
     }
 
     public static void queueBlockBreak(String user, BlockState block, Material type, String blockData, Material breakType, int extraData, int blockNumber) {
+        queueBlockBreak(user, block, type, blockData, breakType, extraData, blockNumber, null);
+    }
+
+    private static void queueBlockBreak(String user, BlockState block, Material type, String blockData, Material breakType, int extraData, int blockNumber, String deferredArtName) {
         boolean matchingMaterial = type != null && block != null && type == block.getType();
         if (matchingMaterial && type == Material.SPAWNER && block instanceof CreatureSpawner) { // Mob spawner
             CreatureSpawner mobSpawner = (CreatureSpawner) block;
-            extraData = EntityUtils.getSpawnerType(mobSpawner.getSpawnedType());
+            EntityType spawnedType = mobSpawner.getSpawnedType();
+            extraData = spawnedType != null ? EntityUtils.getEntityId(spawnedType) : 0;
         }
         else if (matchingMaterial && BlockGroup.LOGGED_BY_LOWER_HALF.contains(type)) { // Double plant
             if (block.getBlockData() instanceof Bisected) {
@@ -219,10 +231,15 @@ public class Queue {
             }
         }
 
-        queueStandardData(new Object[] { null, Process.BLOCK_BREAK, type, extraData, breakType, 0, blockNumber, blockData }, new String[] { user, null }, block, false, Consumer.reserveConsumer());
+        Object detail = (extraData < 0 && type == Material.PAINTING && deferredArtName != null && !deferredArtName.isEmpty()) ? deferredArtName : null;
+        queueStandardData(new Object[] { null, Process.BLOCK_BREAK, type, extraData, breakType, 0, blockNumber, blockData }, new String[] { user, null }, block, false, detail, Consumer.reserveConsumer());
     }
 
     public static void queueBlockPlace(String user, BlockState blockLocation, Material blockType, BlockState blockReplaced, Material forceType, int forceD, int forceData, String blockData) {
+        queueBlockPlace(user, blockLocation, blockType, blockReplaced, forceType, forceD, forceData, blockData, null);
+    }
+
+    public static void queueBlockPlace(String user, BlockState blockLocation, Material blockType, BlockState blockReplaced, Material forceType, int forceD, int forceData, String blockData, String deferredArtName) {
         // If force_data equals "1", current block data will be used in consumer.
         Material type = blockType;
         int data = 0;
@@ -231,7 +248,8 @@ public class Queue {
 
         if (type == Material.SPAWNER && (forceType == null || forceType == type) && blockLocation instanceof CreatureSpawner && blockLocation.getType() == type) { // Mob spawner
             CreatureSpawner mobSpawner = (CreatureSpawner) blockLocation;
-            data = EntityUtils.getSpawnerType(mobSpawner.getSpawnedType());
+            EntityType spawnedType = mobSpawner.getSpawnedType();
+            data = spawnedType != null ? EntityUtils.getEntityId(spawnedType) : 0;
             forceData = 1;
         }
 
@@ -255,9 +273,15 @@ public class Queue {
             forceData = 1;
         }
 
+        Object detail = null;
         if (forceD != -1) {
             data = forceD;
             forceData = 1;
+        }
+        else if (type == Material.PAINTING && deferredArtName != null && !deferredArtName.isEmpty()) {
+            data = -1;
+            forceData = 1;
+            detail = deferredArtName;
         }
 
         String replacedBlockData = null;
@@ -265,7 +289,7 @@ public class Queue {
             replacedBlockData = blockReplaced.getBlockData().getAsString();
         }
 
-        queueStandardData(new Object[] { null, Process.BLOCK_PLACE, type, data, replaceType, replaceData, forceData, blockData, replacedBlockData }, new String[] { user, null }, blockLocation, false, Consumer.reserveConsumer());
+        queueStandardData(new Object[] { null, Process.BLOCK_PLACE, type, data, replaceType, replaceData, forceData, blockData, replacedBlockData }, new String[] { user, null }, blockLocation, false, detail, Consumer.reserveConsumer());
     }
 
     protected static void queueBlockPlaceDelayed(final String user, final Location placed, final Material type, final String blockData, final BlockState replaced, int ticks) {
@@ -339,15 +363,23 @@ public class Queue {
     }
 
     public static void queueSpecifiedContainerTransaction(String user, Location location, Material type, BlockFace face, ItemStack[] before, ItemStack[] after) {
+        tryQueueSpecifiedContainerTransaction(user, location, type, face, before, after);
+    }
+
+    protected static boolean tryQueueSpecifiedContainerTransaction(String user, Location location, Material type, BlockFace face, ItemStack[] before, ItemStack[] after) {
         if (user == null || user.isEmpty() || location == null || location.getWorld() == null || type == null || before == null || after == null) {
-            return;
+            return false;
         }
         ContainerLogger.PreparedTransaction transaction = ContainerLogger.prepareSpecifiedTransaction(location, type, face, before, after);
-        queueStandardData(new Object[] { null, Process.CONTAINER_TRANSACTION, type, 0, null, 0, 0, null }, new String[] { user, null }, transaction, false, Consumer.reserveConsumer());
+        return queueStandardData(new Object[] { null, Process.CONTAINER_TRANSACTION, type, 0, null, 0, 0, null }, new String[] { user, null }, transaction, false, Consumer.reserveConsumer());
     }
 
     public static void queueEntityContainerTransaction(String user, java.util.UUID entityUuid, Location currentLocation, ItemStack[] oldContents, ItemStack[] newContents) {
-        queueEntityContainerTransaction(user, new EntityContainerTransaction(entityUuid, currentLocation, oldContents, newContents));
+        queueEntityContainerTransaction(user, entityUuid, null, currentLocation, oldContents, newContents);
+    }
+
+    public static void queueEntityContainerTransaction(String user, java.util.UUID entityUuid, EntityType entityType, Location currentLocation, ItemStack[] oldContents, ItemStack[] newContents) {
+        queueEntityContainerTransaction(user, new EntityContainerTransaction(entityUuid, entityType, currentLocation, oldContents, newContents));
     }
 
     public static void queueEntityContainerTransaction(String user, EntityContainerTransaction transaction) {
@@ -414,7 +446,7 @@ public class Queue {
         for (Map.Entry<Integer, List<ItemStack>> entry : groups.entrySet()) {
             List<ItemStack> items = new ArrayList<>();
             for (ItemStack item : entry.getValue()) {
-                if (item != null && !BlockUtils.isAir(item.getType()) && item.getAmount() > 0) {
+                if (item != null && item.getType() != null && !BlockUtils.isAir(item.getType()) && item.getAmount() > 0) {
                     items.add(item.clone());
                 }
             }
@@ -436,6 +468,14 @@ public class Queue {
                 ConfigHandler.loggingItem.put(key, generation);
             }
         }
+    }
+
+    protected static boolean queueSpecifiedItemTransaction(String user, Location location, ItemStack item, int action) {
+        if (user == null || user.isBlank() || location == null || location.getWorld() == null || item == null || item.getAmount() <= 0 || item.getType() == null || BlockUtils.isAir(item.getType())) {
+            return false;
+        }
+        ItemLogger.PreparedTransaction transaction = ItemLogger.prepareSpecifiedTransaction(location, item, action);
+        return queueStandardData(new Object[] { null, Process.ITEM_TRANSACTION, null, 0, null, 0, 0, null }, new String[] { user, null }, transaction, false, Consumer.reserveConsumer());
     }
 
     public static boolean queueItemTransaction(String user, Location location, int time, int offset, int itemId) {
@@ -528,16 +568,23 @@ public class Queue {
     }
 
     public static void queueNaturalBlockBreak(String user, BlockState block, Block relative, Material type, String blockData, int data) {
+        queueNaturalBlockBreak(user, block, relative, type, blockData, data, null);
+    }
+
+    public static void queueNaturalBlockBreak(String user, BlockState block, Block relative, Material type, String blockData, int data, String deferredArtName) {
         List<BlockState> blockStates = new ArrayList<>();
         if (relative != null) {
             blockStates.add(relative.getState());
         }
 
-        queueStandardData(new Object[] { null, Process.NATURAL_BLOCK_BREAK, type, data, null, 0, 0, blockData }, new String[] { user, null }, block, false, blockStates, Consumer.reserveConsumer());
+        Object[] row = (data < 0 && type == Material.PAINTING && deferredArtName != null && !deferredArtName.isEmpty())
+                ? new Object[] { null, Process.NATURAL_BLOCK_BREAK, type, data, null, 0, 0, blockData, deferredArtName }
+                : new Object[] { null, Process.NATURAL_BLOCK_BREAK, type, data, null, 0, 0, blockData };
+        queueStandardData(row, new String[] { user, null }, block, false, blockStates, Consumer.reserveConsumer());
     }
 
     public static boolean queuePlayerChat(Player player, String message, long timestamp, boolean cancelled) {
-        if (message == null || message.isEmpty() || message.startsWith("/")) {
+        if (message == null || message.isBlank() || message.startsWith("/")) {
             return false;
         }
         boolean folia = ConfigHandler.isFolia;
@@ -562,7 +609,7 @@ public class Queue {
             return false;
         }
         Config config = Config.getConfig(location.getWorld());
-        if (!config.PLAYER_MESSAGES || (cancelled && !config.LOG_CANCELLED_CHAT)) {
+        if (config == null || !config.PLAYER_MESSAGES || (cancelled && !config.LOG_CANCELLED_CHAT)) {
             return false;
         }
         return queueStandardData(new Object[] { null, Process.PLAYER_CHAT, null, 0, null, 0, 0, null }, new String[] { player.getName(), null }, new Object[] { timestamp, location.clone() }, false, message, Consumer.reserveConsumer());
@@ -625,6 +672,7 @@ public class Queue {
         }
 
         List<Object[]> records = new ArrayList<>(updateCount);
+        List<ConsumerRecord> tokenRecords = new ArrayList<>(updateCount);
         long reservation = Consumer.reserveConsumers(updateCount);
         int rollbackPublicationCount = containerRetries.size();
         for (EntitySpawnData update : spawnRetries) {
@@ -640,17 +688,24 @@ public class Queue {
             int updateIndex = 0;
             for (EntityContainerRollbackUpdate update : containerRetries) {
                 int consumerId = firstConsumerId + updateIndex++;
-                records.add(new Object[] { consumerId, Process.ENTITY_CONTAINER_TRANSITION_UPDATE, null, 0, null, 0, 0, null });
-                Consumer.consumerUsers.get(currentConsumer).put(consumerId, new String[] { StringUtils.normalizeUsername(update.getUser()), null });
+                Object[] row = new Object[] { consumerId, Process.ENTITY_CONTAINER_TRANSITION_UPDATE, null, 0, null, 0, 0, null };
+                String[] userRow = new String[] { StringUtils.normalizeUsername(update.getUser()), null };
+                records.add(row);
+                Consumer.consumerUsers.get(currentConsumer).put(consumerId, userRow);
                 Consumer.consumerObjects.get(currentConsumer).put(consumerId, update);
+                tokenRecords.add(new ConsumerRecord(consumerId, row, userRow, update));
             }
             for (EntitySpawnData update : spawnRetries) {
                 int consumerId = firstConsumerId + updateIndex++;
-                records.add(new Object[] { consumerId, Process.ENTITY_SPAWN_UPDATE, null, 0, null, 0, 0, null });
-                Consumer.consumerUsers.get(currentConsumer).put(consumerId, new String[] { null, null });
+                Object[] row = new Object[] { consumerId, Process.ENTITY_SPAWN_UPDATE, null, 0, null, 0, 0, null };
+                String[] userRow = new String[] { null, null };
+                records.add(row);
+                Consumer.consumerUsers.get(currentConsumer).put(consumerId, userRow);
                 Consumer.consumerObjects.get(currentConsumer).put(consumerId, update);
+                tokenRecords.add(new ConsumerRecord(consumerId, row, userRow, update));
             }
             Consumer.consumer.get(currentConsumer).addAll(0, records);
+            Consumer.registerConsumerRecordsFirst(currentConsumer, tokenRecords);
             published = true;
         }
         finally {
@@ -658,6 +713,9 @@ public class Queue {
                 if (!published) {
                     int currentConsumer = (int) (reservation >>> 32);
                     int firstConsumerId = (int) reservation;
+                    for (Object[] record : records) {
+                        Consumer.unregisterConsumerRecord(currentConsumer, record);
+                    }
                     Consumer.consumer.get(currentConsumer).removeAll(records);
                     for (int index = 0; index < updateCount; index++) {
                         int consumerId = firstConsumerId + index;
@@ -683,6 +741,7 @@ public class Queue {
         int currentConsumer = (int) (reservation >>> 32);
         int firstConsumerId = (int) reservation;
         List<Object[]> records = new ArrayList<>(recordCount);
+        List<ConsumerRecord> tokenRecords = new ArrayList<>(recordCount);
         boolean registered = false;
         boolean published = false;
         try {
@@ -696,17 +755,24 @@ public class Queue {
                 int fromIndex = recordIndex * MAX_ROLLBACK_ROWS_PER_RECORD;
                 int toIndex = Math.min(fromIndex + MAX_ROLLBACK_ROWS_PER_RECORD, rows.size());
                 int consumerId = firstConsumerId + recordIndex;
-                records.add(new Object[] { consumerId, table, null, inventoryRollback ? 1 : 0, null, 0, action, null });
-                Consumer.consumerUsers.get(currentConsumer).put(consumerId, new String[] { normalizedUser, null });
+                Object[] record = new Object[] { consumerId, table, null, inventoryRollback ? 1 : 0, null, 0, action, null };
+                String[] userRow = new String[] { normalizedUser, null };
+                records.add(record);
+                Consumer.consumerUsers.get(currentConsumer).put(consumerId, userRow);
                 QueuePayload payload = new QueuePayload(location, new ArrayList<>(rows.subList(fromIndex, toIndex)));
                 Consumer.consumerObjects.get(currentConsumer).put(consumerId, payload);
+                tokenRecords.add(new ConsumerRecord(consumerId, record, userRow, payload));
             }
             Consumer.consumer.get(currentConsumer).addAll(records);
+            Consumer.registerConsumerRecords(currentConsumer, tokenRecords);
             published = true;
         }
         finally {
             try {
                 if (!published) {
+                    for (Object[] record : records) {
+                        Consumer.unregisterConsumerRecord(currentConsumer, record);
+                    }
                     Consumer.consumer.get(currentConsumer).removeAll(records);
                     for (int recordIndex = 0; recordIndex < recordCount; recordIndex++) {
                         int consumerId = firstConsumerId + recordIndex;

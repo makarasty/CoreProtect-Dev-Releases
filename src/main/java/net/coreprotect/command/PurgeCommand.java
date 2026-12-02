@@ -34,12 +34,15 @@ import net.coreprotect.config.Config;
 import net.coreprotect.config.ConfigHandler;
 import net.coreprotect.consumer.Consumer;
 import net.coreprotect.database.Database;
+import net.coreprotect.database.DuckDBSpatialIndex;
 import net.coreprotect.database.PurgeFilter;
 import net.coreprotect.database.PurgePolicy;
+import net.coreprotect.database.RelationalDatabaseLock;
 import net.coreprotect.language.Phrase;
 import net.coreprotect.language.Selector;
 import net.coreprotect.model.action.LookupActions;
 import net.coreprotect.patch.Patch;
+import net.coreprotect.services.CoreProtectRuntime;
 import net.coreprotect.utility.Chat;
 import net.coreprotect.utility.ChatMessage;
 import net.coreprotect.utility.Color;
@@ -150,6 +153,9 @@ public class PurgeCommand {
     }
 
     static String findUnsupportedPurgeArgument(String[] args) {
+        if (args == null || args.length <= 1) {
+            return null;
+        }
         boolean listContinuation = false;
         String emptyList = null; // an include or exclude argument that has no value yet
         boolean hasRadius = false;
@@ -157,7 +163,7 @@ public class PurgeCommand {
         String coordinateArgument = null;
         String timeRangeArgument = null;
         for (int i = 1; i < args.length; i++) {
-            String token = args[i].trim();
+            String token = args[i] == null ? "" : args[i].trim();
             if (token.length() == 0) {
                 continue;
             }
@@ -206,7 +212,8 @@ public class PurgeCommand {
             String prefix = argument.substring(0, valueStart);
             String value = argument.substring(valueStart);
             if (value.isEmpty() && i + 1 < args.length) {
-                value = args[++i].trim().toLowerCase(Locale.ROOT);
+                String nextArg = args[++i];
+                value = (nextArg == null ? "" : nextArg.trim()).toLowerCase(Locale.ROOT);
                 if (hasEscapedCharacters(value) || !value.startsWith("#") && value.indexOf(':') >= 0) {
                     return token;
                 }
@@ -279,6 +286,11 @@ public class PurgeCommand {
     }
 
     protected static void runCommand(final CommandSender player, boolean permission, String[] args) {
+        runCommand(player, "co", permission, args);
+    }
+
+    protected static void runCommand(final CommandSender player, String label, boolean permission, String[] args) {
+        String safeLabel = (label == null || label.trim().isEmpty()) ? "co" : label.trim();
         if (ConfigHandler.converterRunning || ConfigHandler.migrationRunning) {
             Chat.sendMessage(player, Color.DARK_AQUA + "CoreProtect " + Color.WHITE + "- " + Phrase.build(Phrase.UPGRADE_IN_PROGRESS));
             return;
@@ -291,14 +303,17 @@ public class PurgeCommand {
             Chat.sendMessage(player, Color.DARK_AQUA + "CoreProtect " + Color.WHITE + "- " + Phrase.build(Phrase.NO_PERMISSION));
             return;
         }
-        if (args.length <= 1) {
-            Chat.sendMessage(player, Color.DARK_AQUA + "CoreProtect " + Color.WHITE + "- " + Phrase.build(Phrase.MISSING_PARAMETERS, "/co purge t:<time>"));
+        if (!CoreProtectRuntime.checkCommandReadiness(player, false)) {
+            return;
+        }
+        if (args == null || args.length <= 1) {
+            Chat.sendMessage(player, Color.DARK_AQUA + "CoreProtect " + Color.WHITE + "- " + Phrase.build(Phrase.MISSING_PARAMETERS, "/" + safeLabel + " purge t:<time>"));
             return;
         }
         String unsupportedArgument = findUnsupportedPurgeArgument(args);
         if (unsupportedArgument != null) {
             Chat.sendMessage(player, Color.DARK_AQUA + "CoreProtect " + Color.WHITE + "- " + Phrase.build(Phrase.INVALID_PARAMETER, unsupportedArgument));
-            Chat.sendMessage(player, Color.DARK_AQUA + "CoreProtect " + Color.WHITE + "- " + Phrase.build(Phrase.MISSING_PARAMETERS, "/co help purge"));
+            Chat.sendMessage(player, Color.DARK_AQUA + "CoreProtect " + Color.WHITE + "- " + Phrase.build(Phrase.MISSING_PARAMETERS, "/" + safeLabel + " help purge"));
             return;
         }
 
@@ -326,7 +341,7 @@ public class PurgeCommand {
             }
         }
         if (startTime == 0L && endTime == 0L) {
-            Chat.sendMessage(player, Color.DARK_AQUA + "CoreProtect " + Color.WHITE + "- " + Phrase.build(Phrase.MISSING_PARAMETERS, "/co purge t:<time>"));
+            Chat.sendMessage(player, Color.DARK_AQUA + "CoreProtect " + Color.WHITE + "- " + Phrase.build(Phrase.MISSING_PARAMETERS, "/" + safeLabel + " purge t:<time>"));
             return;
         }
         if (CommandParser.parseWorldEdit(args)) {
@@ -455,19 +470,19 @@ public class PurgeCommand {
         boolean killsOnly = argAction.contains(LookupActions.ENTITY_KILL);
         boolean entityFilter = entity || killsOnly || !excludeEntityIds.isEmpty();
         boolean excludeWithoutKills = !excludeEntityIds.isEmpty() && hasBlock && !entity; // a block restriction keeps every kill
-        if ((killsOnly && hasBlock) || (entity && !excludeEntityIds.isEmpty()) || excludeWithoutKills || ((entityFilter || argRadius != null) && ConfigHandler.databaseType.isClickHouse())) {
+        if ((killsOnly && hasBlock) || excludeWithoutKills || ((entityFilter || argRadius != null) && ConfigHandler.databaseType.isClickHouse())) {
             Chat.sendMessage(player, Color.DARK_AQUA + "CoreProtect " + Color.WHITE + "- " + Phrase.build(Phrase.ACTION_NOT_SUPPORTED));
             return;
         }
         if (argRadius != null && !hasBlock && !entity && !killsOnly) {
             // A radius only limits co_block rows, so the purge must be restricted to them
-            Chat.sendMessage(player, Color.DARK_AQUA + "CoreProtect " + Color.WHITE + "- " + Phrase.build(Phrase.MISSING_PARAMETERS, "/co purge t:<time> r:<radius> i:<include>"));
+            Chat.sendMessage(player, Color.DARK_AQUA + "CoreProtect " + Color.WHITE + "- " + Phrase.build(Phrase.MISSING_PARAMETERS, "/" + safeLabel + " purge t:<time> r:<radius> i:<include>"));
             return;
         }
 
         boolean optimizeCheck = false;
         for (String arg : args) {
-            if (arg.trim().equalsIgnoreCase("#optimize")) {
+            if (arg != null && arg.trim().equalsIgnoreCase("#optimize")) {
                 optimizeCheck = true;
                 break;
             }
@@ -580,67 +595,76 @@ public class PurgeCommand {
             boolean abort = false;
             String retainedPrefix = ConfigHandler.prefix;
 
-            if (ConfigHandler.databaseType.isSQLite()) {
-                sqliteTemporary = sqliteTempDatabase();
-                attachSQLitePurgeDatabase(connection, sqliteTemporary);
-                retainedPrefix = "tmp_db." + ConfigHandler.prefix;
-            }
-
-            Integer[] lastVersion = Patch.getDatabaseVersion(connection, true);
-            boolean newVersion = VersionUtils.newVersion(lastVersion, VersionUtils.getInternalPluginVersion());
-            if (newVersion && !ConfigHandler.EDITION_BRANCH.contains("-dev")) {
-                Chat.sendGlobalMessage(player, Phrase.build(Phrase.PURGE_FAILED));
-                return;
-            }
-
-            if (ConfigHandler.databaseType.isDuckDB()) {
-                transactionStatement = createPurgeStatement(connection);
-                Database.beginTransaction(transactionStatement, ConfigHandler.databaseType);
-                duckPurgeStarted = true;
-                duckTransaction = true;
-            }
-
-            if (ConfigHandler.databaseType.isSQLite()) {
-                SQLiteRebuild rebuild = rebuildSQLiteTables(connection, player, filter, retainedPrefix);
-                removed = rebuild.removed;
-                abort = rebuild.aborted;
-            }
-            else {
-                mysqlPurgeStarted = ConfigHandler.databaseType.isMySQL();
-                removed = deleteRelationalRows(connection, player, filter);
-            }
-
-            if (ConfigHandler.databaseType.isMySQL() && optimize) {
-                removed += sweepMySqlOrphans(connection, filter);
-            }
-            if (!abort) {
-                removed += deleteOrphanedEntityRows(connection, retainedPrefix, filter);
-            }
-            mysqlDeletesCompleted = mysqlPurgeStarted;
-            if (mysqlDeletesCompleted && optimize) {
-                optimizeMySqlTables(connection, player);
-            }
-
-            if (duckTransaction) {
-                activePurgeStatement = transactionStatement;
-                requirePurgeNotCancelled();
-                if (!Database.commitTransactionChecked(transactionStatement, ConfigHandler.databaseType, () -> duckCommitAttempted.set(true))) {
-                    throw new SQLException("Unable to commit DuckDB purge transaction");
+            try (AutoCloseable boundLock = Database.bindLockConnection(connection);
+                    RelationalDatabaseLock.LeaseScope leaseScope = Database.beginInProcessLeaseWork()) {
+                if (ConfigHandler.databaseType.isSQLite()) {
+                    sqliteTemporary = sqliteTempDatabase();
+                    attachSQLitePurgeDatabase(connection, sqliteTemporary);
+                    retainedPrefix = "tmp_db." + ConfigHandler.prefix;
                 }
-                duckTransaction = false;
-                duckPurgeStarted = false;
-                duckCommitAttempted.set(false);
-                requirePurgeNotCancelled();
-                try {
-                    transactionStatement.execute("CHECKPOINT");
+
+                Integer[] lastVersion = Patch.getDatabaseVersion(connection, true);
+                boolean newVersion = VersionUtils.newVersion(lastVersion, VersionUtils.getInternalPluginVersion());
+                if (newVersion && !ConfigHandler.EDITION_BRANCH.contains("-dev")) {
+                    Chat.sendGlobalMessage(player, Phrase.build(Phrase.PURGE_FAILED));
+                    return;
                 }
-                catch (SQLException e) {
-                    if (!shutdownCancellationRequested) {
-                        ErrorReporter.report(e);
+
+                if (ConfigHandler.databaseType.isDuckDB()) {
+                    transactionStatement = createPurgeStatement(connection);
+                    Database.beginTransaction(transactionStatement, ConfigHandler.databaseType);
+                    duckPurgeStarted = true;
+                    duckTransaction = true;
+                }
+
+                if (ConfigHandler.databaseType.isSQLite()) {
+                    SQLiteRebuild rebuild = rebuildSQLiteTables(connection, player, filter, retainedPrefix);
+                    removed = rebuild.removed;
+                    abort = rebuild.aborted;
+                }
+                else {
+                    mysqlPurgeStarted = ConfigHandler.databaseType.isMySQL();
+                    removed = deleteRelationalRows(connection, player, filter);
+                }
+
+                if (ConfigHandler.databaseType.isMySQL() && optimize) {
+                    removed += sweepMySqlOrphans(connection, filter);
+                }
+                if (!abort) {
+                    removed += deleteOrphanedEntityRows(connection, retainedPrefix, filter);
+                }
+                mysqlDeletesCompleted = mysqlPurgeStarted;
+                if (mysqlDeletesCompleted && optimize) {
+                    optimizeMySqlTables(connection, player);
+                }
+
+                if (duckTransaction) {
+                    activePurgeStatement = transactionStatement;
+                    requirePurgeNotCancelled();
+                    if (!Database.commitTransactionChecked(transactionStatement, ConfigHandler.databaseType, () -> duckCommitAttempted.set(true))) {
+                        throw new SQLException("Unable to commit DuckDB purge transaction");
                     }
+                    duckTransaction = false;
+                    duckCommitAttempted.set(true);
+                    DuckDBSpatialIndex.invalidate(connection, ConfigHandler.prefix);
+                    duckPurgeStarted = false;
+                    duckCommitAttempted.set(false);
+                    requirePurgeNotCancelled();
+                    try {
+                        transactionStatement.execute("CHECKPOINT");
+                    }
+                    catch (SQLException e) {
+                        if (!shutdownCancellationRequested) {
+                            ErrorReporter.report(e);
+                        }
+                    }
+                    transactionStatement.close();
+                    transactionStatement = null;
                 }
-                transactionStatement.close();
-                transactionStatement = null;
+
+                if (leaseScope != null) {
+                    leaseScope.close(connection);
+                }
             }
 
             connection.close();
@@ -673,6 +697,7 @@ public class PurgeCommand {
             resumePersistence = false;
             handoffStarted = true;
             if (ConfigHandler.databaseType.isSQLite()) {
+                Database.closeConnection();
                 replaceSQLiteDatabase(sqliteTemporary);
                 sqliteTemporary = null;
             }
@@ -692,6 +717,7 @@ public class PurgeCommand {
                 duckRollbackSucceeded = Database.rollbackTransaction(transactionStatement, ConfigHandler.databaseType);
             }
             if (ConfigHandler.databaseType.isDuckDB() && requiresDuckDatabaseReload(duckPurgeStarted, duckCommitAttempted.get(), duckRollbackSucceeded)) {
+                DuckDBSpatialIndex.reset();
                 Consumer.requireDatabaseReload();
                 ConfigHandler.databaseReachable = false;
                 resumePersistence = false;
@@ -838,10 +864,10 @@ public class PurgeCommand {
                 try {
                     String timeLimit = "";
                     if (table.equals("entity")) {
-                        timeLimit = " WHERE " + purgeFilter.entityRetainCondition(purgePrefix + "block");
+                        timeLimit = " WHERE " + purgeFilter.entityRetainCondition(purgePrefix + "block", ConfigHandler.prefix);
                     }
                     else {
-                        String purgeCondition = purgeFilter.deleteCondition(table);
+                        String purgeCondition = purgeFilter.deleteCondition(table, ConfigHandler.prefix);
                         if (purgeCondition != null) {
                             timeLimit = " WHERE NOT COALESCE((" + purgeCondition + "), 0)";
                         }
@@ -888,11 +914,11 @@ public class PurgeCommand {
 
                 try {
                     if (table.equals("entity")) {
-                        query = purgeFilter.deleteUnreferencedEntities(purgePrefix + "entity", purgePrefix + "block");
+                        query = purgeFilter.deleteUnreferencedEntities(purgePrefix + "entity", purgePrefix + "block", ConfigHandler.prefix);
                         executePurgeStatement(connection, query);
                     }
                     else {
-                        String purgeCondition = purgeFilter.deleteCondition(table);
+                        String purgeCondition = purgeFilter.deleteCondition(table, ConfigHandler.prefix);
                         if (purgeCondition != null) {
                             query = "DELETE FROM " + purgePrefix + table + " WHERE " + purgeCondition;
                             executePurgeStatement(connection, query);
@@ -913,6 +939,7 @@ public class PurgeCommand {
                     reportPurgeFailure(e);
                 }
             }
+            Database.renewRelationalLockOnConnection(connection);
         }
         return new SQLiteRebuild(removed, false);
     }
@@ -922,7 +949,7 @@ public class PurgeCommand {
         for (String table : ConfigHandler.databaseTables) {
             requirePurgeNotCancelled();
             Chat.sendGlobalMessage(player, Phrase.build(Phrase.PURGE_PROCESSING, table.replace('_', ' ')));
-            String purgeCondition = purgeFilter.deleteCondition(table);
+            String purgeCondition = purgeFilter.deleteCondition(table, ConfigHandler.prefix);
             if (purgeCondition == null) {
                 continue;
             }
@@ -931,11 +958,13 @@ public class PurgeCommand {
                 String entityQuery = purgeFilter.deleteEntitiesOfPurgedKills(ConfigHandler.databaseType, ConfigHandler.prefix);
                 if (ConfigHandler.databaseType.isMySQL()) {
                     removed += deleteMySqlKillRows(connection, entityQuery, query);
+                    Database.renewRelationalLockOnConnection(connection);
                     continue;
                 }
                 removed += executePurgeUpdate(connection, entityQuery);
             }
             removed += executePurgeUpdate(connection, query);
+            Database.renewRelationalLockOnConnection(connection);
         }
         return removed;
     }
@@ -1020,6 +1049,7 @@ public class PurgeCommand {
             requirePurgeNotCancelled();
             String query = "OPTIMIZE LOCAL TABLE " + ConfigHandler.prefix + table;
             executePurgeStatement(connection, query);
+            Database.renewRelationalLockOnConnection(connection);
         }
     }
 

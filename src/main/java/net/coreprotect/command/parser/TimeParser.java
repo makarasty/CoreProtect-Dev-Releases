@@ -105,6 +105,7 @@ public class TimeParser {
         private final DurationSide second = new DurationSide();
         private boolean range;
         private String invalidArgument;
+        private boolean invalidTimeRange;
 
         public long[] sortedSeconds() {
             long firstSeconds = first.toSeconds();
@@ -114,6 +115,10 @@ public class TimeParser {
 
         public String invalidArgument() {
             return invalidArgument;
+        }
+
+        public boolean isInvalidTimeRange() {
+            return invalidTimeRange;
         }
 
         public String description() {
@@ -228,6 +233,10 @@ public class TimeParser {
             parsed.first.merge(startEntries);
             parsed.second.merge(endEntries);
             parsed.range = true;
+            if (parsed.first.toSeconds() == parsed.second.toSeconds()) {
+                parsed.invalidTimeRange = true;
+                return false;
+            }
         }
         return true;
     }
@@ -263,6 +272,12 @@ public class TimeParser {
         return entries.isEmpty() ? null : entries;
     }
 
+    private static final String[] ROW_PREFIXES = {
+            "rows:",
+            "row:",
+            "limit:"
+    };
+
     /**
      * Parse rows from command arguments
      * 
@@ -276,12 +291,12 @@ public class TimeParser {
 
         for (int index = 1; index < inputArguments.length; index++) {
             String argument = ParserUtils.normalize(inputArguments[index]);
-            if (argument.equals("rows:")) {
+            if (ParserUtils.equalsAny(argument, ROW_PREFIXES)) {
                 next = 1;
                 continue;
             }
 
-            String stripped = ParserUtils.stripPrefix(argument, "rows:");
+            String stripped = ParserUtils.stripPrefix(argument, ROW_PREFIXES);
             if (next == 1 || stripped != null) {
                 String rowSpec = ((stripped != null) ? stripped : argument).trim();
                 next = 0;
@@ -295,6 +310,29 @@ public class TimeParser {
         }
 
         return rows;
+    }
+
+    public static int parseRows(String rowSpec) {
+        if (rowSpec == null) {
+            return 0;
+        }
+        String trimmed = rowSpec.trim();
+        if (trimmed.isEmpty() || trimmed.length() > 10) {
+            return 0;
+        }
+        for (int i = 0; i < trimmed.length(); i++) {
+            char c = trimmed.charAt(i);
+            if (c < '0' || c > '9') {
+                return 0;
+            }
+        }
+        try {
+            int parsed = Integer.parseInt(trimmed);
+            return parsed > 0 ? parsed : 0;
+        }
+        catch (NumberFormatException e) {
+            return 0;
+        }
     }
 
     private static boolean isPositiveRowCount(String value) {

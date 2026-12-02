@@ -52,7 +52,7 @@ public final class HopperPushListener {
             HopperTransactionUtils.recordItemRemoved(HopperTransactionUtils.getTransactionId(location), movedItem);
         }
         HopperPullListener.flushPendingPull(destinationLocation, destinationContainer);
-        if (!Config.getConfig(location.getWorld()).ITEM_TRANSACTIONS) {
+        if (!Config.getConfig(location.getWorld()).CONTAINER_TRANSACTIONS) {
             return;
         }
         if (Config.getConfig(location.getWorld()).HOPPER_FILTER_META && !movedItem.hasItemMeta()) {
@@ -60,6 +60,7 @@ public final class HopperPushListener {
             return;
         }
 
-        ContainerCapture.begin(user, Material.CHEST, destinationLocation.clone(), destinationInventory, destinationContainer, null);
+        Material destinationType = InventoryChangeListener.resolveContainerType(destinationHolder);
+        ContainerCapture.begin(user, destinationType, destinationLocation.clone(), destinationInventory, destinationContainer, null);
     }
 }

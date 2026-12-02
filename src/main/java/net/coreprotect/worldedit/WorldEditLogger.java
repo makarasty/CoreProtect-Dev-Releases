@@ -3,11 +3,13 @@ package net.coreprotect.worldedit;
 import org.bukkit.Location;
 import org.bukkit.Material;
 import org.bukkit.Server;
+import org.bukkit.block.BlockFace;
 import org.bukkit.block.BlockState;
 import org.bukkit.block.data.Bisected;
 import org.bukkit.block.data.Bisected.Half;
 import org.bukkit.block.data.BlockData;
 import org.bukkit.block.data.Waterlogged;
+import org.bukkit.block.data.type.Bed;
 import org.bukkit.block.data.type.Stairs;
 import org.bukkit.block.data.type.TrapDoor;
 import org.bukkit.inventory.ItemStack;
@@ -21,10 +23,12 @@ import com.sk89q.worldedit.math.BlockVector3;
 
 import net.coreprotect.bukkit.BukkitAdapter;
 import net.coreprotect.config.Config;
+import net.coreprotect.listener.player.InventoryChangeListener;
 import net.coreprotect.consumer.Queue;
 import net.coreprotect.model.BlockGroup;
 import net.coreprotect.model.action.SignActions;
 import net.coreprotect.utility.BlockUtils;
+import net.coreprotect.utility.ItemUtils;
 
 public class WorldEditLogger extends Queue {
 
@@ -39,7 +43,7 @@ public class WorldEditLogger extends Queue {
 
     protected static boolean needsBaseBlock(Material type, Config config) {
         return type == Material.SPAWNER || BlockUtils.isSkull(type) || WorldEditTileData.isBanner(type) || WorldEditTileData.isCommandBlock(type)
-                || BlockGroup.SHULKER_BOXES.contains(type) || (config.ITEM_TRANSACTIONS && BlockGroup.CONTAINERS.contains(type))
+                || BlockGroup.SHULKER_BOXES.contains(type) || (config.CONTAINER_TRANSACTIONS && BlockGroup.CONTAINERS.contains(type))
                 || (config.SIGN_TEXT && BukkitAdapter.ADAPTER.isSign(type));
     }
 
@@ -51,7 +55,26 @@ public class WorldEditLogger extends Queue {
      * Whether otherData, read from the side the half of blockData points to, is the opposite half of the same double block.
      */
     protected static boolean isOtherHalf(BlockData blockData, BlockData otherData) {
-        return otherData.getMaterial() == blockData.getMaterial() && otherData instanceof Bisected && ((Bisected) otherData).getHalf() != ((Bisected) blockData).getHalf();
+        if (otherData.getMaterial() != blockData.getMaterial()) {
+            return false;
+        }
+        if (blockData instanceof Bed && otherData instanceof Bed) {
+            Bed bed = (Bed) blockData;
+            Bed otherBed = (Bed) otherData;
+            return bed.getFacing() == otherBed.getFacing() && bed.getPart() != otherBed.getPart();
+        }
+        return blockData instanceof Bisected && otherData instanceof Bisected && ((Bisected) otherData).getHalf() != ((Bisected) blockData).getHalf();
+    }
+
+    static boolean isSameBedHalf(BlockData first, BlockData second) {
+        if (!(first instanceof Bed) || !(second instanceof Bed)) {
+            return false;
+        }
+        Bed firstBed = (Bed) first;
+        Bed secondBed = (Bed) second;
+        return firstBed.getMaterial() == secondBed.getMaterial()
+                && firstBed.getPart() == secondBed.getPart()
+                && firstBed.getFacing() == secondBed.getFacing();
     }
 
     /**
@@ -59,6 +82,20 @@ public class WorldEditLogger extends Queue {
      * Null when the neighbouring block is not the matching opposite half.
      */
     protected static BlockState getOtherHalf(Extent extent, BlockVector3 position, Location location, BlockData blockData) {
+        if (blockData instanceof Bed) {
+            Bed bed = (Bed) blockData;
+            BlockFace direction = bed.getPart() == Bed.Part.HEAD ? bed.getFacing().getOppositeFace() : bed.getFacing();
+            BlockVector3 otherPos = position.add(direction.getModX(), 0, direction.getModZ());
+            BlockStateConversion other = BlockStateConversion.of(extent.getBlock(otherPos));
+            if (!isOtherHalf(blockData, other.getBlockData())) {
+                return null;
+            }
+
+            Location otherLocation = location.clone();
+            otherLocation.add(direction.getModX(), 0, direction.getModZ());
+            return new WorldEditBlockState(otherLocation, other.getMaterial(), other.getBlockData());
+        }
+
         if (!(blockData instanceof Bisected) || blockData instanceof Stairs || blockData instanceof TrapDoor || BukkitAdapter.ADAPTER.isSingleBlockPitcherCrop(blockData)) {
             return null;
         }
@@ -83,6 +120,10 @@ public class WorldEditLogger extends Queue {
      * @param otherHalf The matching other half of a double block as it was before this edit changed it, or null. Callers that do not log block physics only supply the lower half of a top half.
      */
     protected static void postProcess(Actor actor, Location location, BlockStateConversion oldState, CompoundTag oldTile, BlockStateConversion newState, CompoundTag newTile, Config config, boolean logBlockPhysics, BlockState otherHalf) {
+        postProcess(actor, location, oldState, oldTile, newState, newTile, config, logBlockPhysics, otherHalf, false);
+    }
+
+    protected static void postProcess(Actor actor, Location location, BlockStateConversion oldState, CompoundTag oldTile, BlockStateConversion newState, CompoundTag newTile, Config config, boolean logBlockPhysics, BlockState otherHalf, boolean skipBreak) {
         Material oldType = oldState.getMaterial();
         Material newType = newState.getMaterial();
         if (oldType == newType && oldState.getDataString().equals(newState.getDataString()) && !WorldEditTileData.changed(oldTile, newTile)) {
@@ -108,25 +149,43 @@ public class WorldEditLogger extends Queue {
         }
 
         String user = actor.getName();
-        if (logBreak) {
-            ItemStack[] items = capturedInventory(oldType, oldTile, config.ITEM_TRANSACTIONS);
+        if (config.CONTAINER_TRANSACTIONS && (BlockGroup.CONTAINERS.contains(oldType) || BlockGroup.CONTAINERS.contains(newType))) {
+            InventoryChangeListener.flushCapturedContainerTransactions(location);
+        }
+        if (logBreak && !skipBreak) {
+            ItemStack[] items = capturedInventory(oldType, oldTile, config.CONTAINER_TRANSACTIONS);
             WorldEditTileData.captureBlockMetadata(oldBlock, oldTile, items);
-            if (config.ITEM_TRANSACTIONS && items != null && BlockGroup.CONTAINERS.contains(oldType)) {
+            if (config.CONTAINER_TRANSACTIONS && items != null && BlockGroup.CONTAINERS.contains(oldType) && !BlockGroup.SHULKER_BOXES.contains(oldType)) {
                 Queue.queueContainerBreak(user, location, oldType, items);
             }
             logSign(user, location, oldType, oldTile, config, SignActions.BREAK, 5);
             int extraData = oldType == Material.SPAWNER ? WorldEditTileData.readSpawner(oldTile, 0) : 0;
-            Queue.queueBlockBreak(user, oldBlock, oldType, oldState.getDataString(), null, extraData, 0);
-            if (logBlockPhysics && oldType != newType && otherHalf != null && !BlockGroup.LOGGED_BY_LOWER_HALF.contains(oldType)) {
-                Queue.queueBlockBreak(user, otherHalf, otherHalf.getType(), otherHalf.getBlockData().getAsString(), null, 0, 0);
+            if (oldData instanceof Bed) {
+                if (((Bed) oldData).getPart() == Bed.Part.FOOT) {
+                    Queue.queueBlockBreak(user, oldBlock, oldType, oldState.getDataString(), null, extraData, 0);
+                }
+                else if (logBlockPhysics && otherHalf != null && (oldType != newType || !isSameBedHalf(oldData, newData))) {
+                    Queue.queueBlockBreak(user, otherHalf, otherHalf.getType(), otherHalf.getBlockData().getAsString(), null, 0, 0);
+                }
+            }
+            else {
+                Queue.queueBlockBreak(user, oldBlock, oldType, oldState.getDataString(), null, extraData, 0);
+                if (logBlockPhysics && oldType != newType && otherHalf != null && !BlockGroup.LOGGED_BY_LOWER_HALF.contains(oldType)) {
+                    Queue.queueBlockBreak(user, otherHalf, otherHalf.getType(), otherHalf.getBlockData().getAsString(), null, 0, 0);
+                }
             }
         }
 
         WorldEditBlockState newBlock = new WorldEditBlockState(location, newType, newData);
         if (!newAir) {
-            WorldEditTileData.captureBlockMetadata(newBlock, newTile, capturedInventory(newType, newTile, false));
+            ItemStack[] newItems = capturedInventory(newType, newTile, config.CONTAINER_TRANSACTIONS);
+            WorldEditTileData.captureBlockMetadata(newBlock, newTile, newItems);
             int extraData = newType == Material.SPAWNER ? WorldEditTileData.readSpawner(newTile, -1) : -1;
             Queue.queueBlockPlace(user, newBlock, newType, null, newType, extraData, 0, newDataString);
+            if (config.CONTAINER_TRANSACTIONS && newItems != null && BlockGroup.CONTAINERS.contains(newType) && !BlockGroup.SHULKER_BOXES.contains(newType)) {
+                ItemUtils.mergeItems(newType, newItems);
+                Queue.queueSpecifiedContainerTransaction(user, location, newType, null, new ItemStack[0], newItems);
+            }
             logSign(user, location, newType, newTile, config, SignActions.PLACE, 0);
         }
         else if (logBlockPhysics && oldData instanceof Waterlogged && ((Waterlogged) oldData).isWaterlogged()) {
@@ -134,8 +193,8 @@ public class WorldEditLogger extends Queue {
         }
     }
 
-    private static ItemStack[] capturedInventory(Material type, CompoundTag tag, boolean itemTransactions) {
-        return BlockGroup.SHULKER_BOXES.contains(type) || (itemTransactions && BlockGroup.CONTAINERS.contains(type)) ? WorldEditTileData.readInventory(tag) : null;
+    private static ItemStack[] capturedInventory(Material type, CompoundTag tag, boolean containerTransactions) {
+        return BlockGroup.SHULKER_BOXES.contains(type) || (containerTransactions && BlockGroup.CONTAINERS.contains(type)) ? WorldEditTileData.readInventory(tag) : null;
     }
 
     private static void logSign(String user, Location location, Material type, CompoundTag tile, Config config, int action, int offset) {

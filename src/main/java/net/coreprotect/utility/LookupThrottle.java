@@ -1,5 +1,10 @@
 package net.coreprotect.utility;
 
+import java.util.Objects;
+
+import org.bukkit.command.CommandSender;
+
+import net.coreprotect.command.CommandThrottle;
 import net.coreprotect.config.ConfigHandler;
 
 public final class LookupThrottle {
@@ -8,24 +13,24 @@ public final class LookupThrottle {
     private LookupThrottle() {
     }
 
-    public static Claim acquire(String name, long cooldownMillis) {
-        synchronized (ConfigHandler.lookupThrottle) {
-            long now = System.currentTimeMillis();
-            Object[] state = ConfigHandler.lookupThrottle.get(name);
-            if (state != null && ((boolean) state[0] || now - (long) state[1] < cooldownMillis)) {
-                return null;
-            }
-
-            Object[] active = new Object[] { true, now };
-            ConfigHandler.lookupThrottle.put(name, active);
-            return new Claim(name, active);
+    public static Claim acquire(CommandSender sender, long cooldownMillis) {
+        if (sender == null) {
+            return null;
         }
+        CommandThrottle.Claim claim = CommandThrottle.tryAcquire(sender, cooldownMillis);
+        return claim == null ? null : new Claim(sender.getName(), claim);
+    }
+
+    public static Claim acquire(String name, long cooldownMillis) {
+        CommandThrottle.Claim claim = CommandThrottle.tryAcquire(name, cooldownMillis);
+        return claim == null ? null : new Claim(name, claim);
     }
 
     public static void publish(String name, Runnable update) {
-        synchronized (ConfigHandler.lookupThrottle) {
+        Object lock = ConfigHandler.lookupThrottle != null ? ConfigHandler.lookupThrottle : LookupThrottle.class;
+        synchronized (lock) {
             Claim claim = CURRENT_LOOKUP.get();
-            if (claim == null || (claim.name.equals(name) && claim.isCurrent())) {
+            if (claim == null || (Objects.equals(claim.name, name) && claim.isCurrent())) {
                 update.run();
             }
         }
@@ -33,15 +38,15 @@ public final class LookupThrottle {
 
     public static final class Claim implements AutoCloseable {
         private final String name;
-        private final Object[] entry;
+        private final CommandThrottle.Claim delegate;
 
-        private Claim(String name, Object[] entry) {
+        private Claim(String name, CommandThrottle.Claim delegate) {
             this.name = name;
-            this.entry = entry;
+            this.delegate = delegate;
         }
 
         public boolean isCurrent() {
-            return ConfigHandler.lookupThrottle.get(name) == entry;
+            return delegate.isCurrent();
         }
 
         public void runLookup(Runnable action) {
@@ -60,11 +65,7 @@ public final class LookupThrottle {
 
         @Override
         public void close() {
-            synchronized (ConfigHandler.lookupThrottle) {
-                if (isCurrent()) {
-                    ConfigHandler.lookupThrottle.put(name, new Object[] { false, System.currentTimeMillis() });
-                }
-            }
+            delegate.close();
         }
     }
 }

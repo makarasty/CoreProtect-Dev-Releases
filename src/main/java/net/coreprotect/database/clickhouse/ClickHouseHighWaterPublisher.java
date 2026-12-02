@@ -34,16 +34,37 @@ final class ClickHouseHighWaterPublisher {
         }
 
         try (ClickHouseRowBinaryBuffer rows = encode(identity, marks)) {
-            ClickHouseBatchPublisher.publishWithRetry("ClickHouse high-water batch", () -> {
-                writerRegistration.verifyOwned();
-                nativeClient.insert(table, ClickHouseSchema.RETENTION_HIGH_WATER_COLUMNS, rows.openStream(), identity, "high_water");
-            }, () -> {
-                Status status = readStatus(identity);
-                if (status.matches(marks)) {
-                    return ClickHouseBatchPublisher.Reconciliation.COMPLETE;
-                }
-                return status.isRetryableSubsetOf(marks) ? ClickHouseBatchPublisher.Reconciliation.RETRY : ClickHouseBatchPublisher.Reconciliation.CONFLICT;
-            }, () -> new SQLException("ClickHouse high-water batch is partial or conflicting for batch sequence " + identity.getBatchSequence()));
+            try {
+                ClickHouseBatchPublisher.publishWithRetry("ClickHouse high-water batch", () -> {
+                    try {
+                        writerRegistration.verifyWriteOwnership();
+                    }
+                    catch (ClickHouseCatalogLock.OwnershipException exception) {
+                        throw new OwnershipAbortException(exception);
+                    }
+                    nativeClient.insert(table, ClickHouseSchema.RETENTION_HIGH_WATER_COLUMNS, rows.openStream(), identity, "high_water");
+                }, () -> {
+                    Status status = readStatus(identity);
+                    if (status.matches(marks)) {
+                        return ClickHouseBatchPublisher.Reconciliation.COMPLETE;
+                    }
+                    return status.isRetryableSubsetOf(marks) ? ClickHouseBatchPublisher.Reconciliation.RETRY : ClickHouseBatchPublisher.Reconciliation.CONFLICT;
+                }, () -> new SQLException("ClickHouse high-water batch is partial or conflicting for batch sequence " + identity.getBatchSequence()));
+            }
+            catch (OwnershipAbortException exception) {
+                throw exception.cause;
+            }
+        }
+    }
+
+    private static final class OwnershipAbortException extends RuntimeException {
+
+        private static final long serialVersionUID = 1L;
+        private final ClickHouseCatalogLock.OwnershipException cause;
+
+        private OwnershipAbortException(ClickHouseCatalogLock.OwnershipException cause) {
+            super(cause);
+            this.cause = cause;
         }
     }
 
@@ -53,6 +74,8 @@ final class ClickHouseHighWaterPublisher {
             LocalDateTime recordedAt = LocalDateTime.now(ZoneOffset.UTC);
             for (Map.Entry<ClickHouseFamily, Long> mark : marks.entrySet()) {
                 rows.beginRow();
+                rows.set("dataset_id", identity.getDatasetId());
+                rows.set("producer_id", identity.getProducerId());
                 rows.set("batch_sequence", identity.getBatchSequence());
                 rows.set("family", mark.getKey().getTableName());
                 rows.set("rowid", mark.getValue());
@@ -70,11 +93,13 @@ final class ClickHouseHighWaterPublisher {
 
     private Status readStatus(ClickHouseBatchIdentity identity) throws SQLException {
         String sql = "SELECT family,rowid,count() FROM " + table
-                + " WHERE batch_sequence=? GROUP BY family,rowid";
+                + " WHERE dataset_id=? AND producer_id=? AND batch_sequence=? GROUP BY family,rowid";
         EnumMap<ClickHouseFamily, Long> values = new EnumMap<>(ClickHouseFamily.class);
         boolean conflicting = false;
         try (Connection connection = jdbc.openConnection(); PreparedStatement statement = connection.prepareStatement(sql)) {
-            statement.setLong(1, identity.getBatchSequence());
+            statement.setObject(1, identity.getDatasetId());
+            statement.setObject(2, identity.getProducerId());
+            statement.setLong(3, identity.getBatchSequence());
             try (ResultSet resultSet = statement.executeQuery()) {
                 while (resultSet.next()) {
                     ClickHouseFamily family;

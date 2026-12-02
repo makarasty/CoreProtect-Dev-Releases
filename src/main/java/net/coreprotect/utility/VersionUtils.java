@@ -1,18 +1,15 @@
 package net.coreprotect.utility;
 
-import java.io.InputStream;
-import java.io.InputStreamReader;
-import java.nio.charset.StandardCharsets;
 import java.util.Locale;
 
 import org.bukkit.Bukkit;
-import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.plugin.Plugin;
 import org.bukkit.plugin.PluginDescriptionFile;
 
 import net.coreprotect.CoreProtect;
 import net.coreprotect.config.ConfigHandler;
 import net.coreprotect.language.Phrase;
+import net.coreprotect.services.BuildMetadata;
 import net.coreprotect.thread.NetworkHandler;
 import net.coreprotect.worldedit.CoreProtectEditSessionEvent;
 
@@ -56,12 +53,23 @@ public class VersionUtils {
         return StringUtils.convertArray(parts);
     }
 
-    public static String getPluginVersion() {
+    public static String getRawPluginVersion() {
         CoreProtect instance = CoreProtect.getInstance();
-        if (instance == null || instance.getDescription() == null) {
-            return "";
+        if (instance != null && instance.getDescription() != null) {
+            String version = instance.getDescription().getVersion();
+            if (version != null) {
+                String trimmed = version.trim();
+                if (!trimmed.isEmpty() && !(trimmed.startsWith("${") && trimmed.endsWith("}"))) {
+                    return trimmed;
+                }
+            }
         }
-        return stripPreReleaseAndBuild(instance.getDescription().getVersion());
+        String metadataVersion = BuildMetadata.pluginVersion();
+        return metadataVersion == null ? "" : metadataVersion.trim();
+    }
+
+    public static String getPluginVersion() {
+        return stripPreReleaseAndBuild(getRawPluginVersion());
     }
 
     public static Integer[] getInternalPluginVersion() {
@@ -167,37 +175,7 @@ public class VersionUtils {
     }
 
     public static String getBranch() {
-        String branch = "";
-        try {
-            CoreProtect instance = CoreProtect.getInstance();
-            if (instance == null) {
-                return "";
-            }
-
-            try (InputStream stream = instance.getClass().getResourceAsStream("/plugin.yml")) {
-                if (stream == null) {
-                    return "";
-                }
-                try (InputStreamReader reader = new InputStreamReader(stream, StandardCharsets.UTF_8)) {
-                    branch = YamlConfiguration.loadConfiguration(reader).getString("branch");
-                }
-            }
-
-            if (branch == null || branch.equals("${project.branch}")) {
-                branch = "";
-            }
-            if (branch.startsWith("-")) {
-                branch = branch.substring(1);
-            }
-            if (branch.length() > 0) {
-                branch = "-" + branch;
-            }
-        }
-        catch (Exception e) {
-            ErrorReporter.report(e);
-        }
-
-        return branch;
+        return BuildMetadata.editionBranch();
     }
 
     public static boolean newVersion(Integer[] oldVersion, Integer[] currentVersion) {

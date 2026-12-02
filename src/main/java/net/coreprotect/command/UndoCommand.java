@@ -21,13 +21,13 @@ public class UndoCommand {
             Chat.sendMessage(user, Color.DARK_AQUA + "CoreProtect " + Color.WHITE + "- " + Phrase.build(Phrase.NO_PERMISSION));
             return;
         }
-        if (args.length > 1) {
+        if (args != null && args.length > 1) {
             Chat.sendMessage(user, Color.DARK_AQUA + "CoreProtect " + Color.WHITE + "- " + Phrase.build(Phrase.INVALID_PARAMETER, args[1]));
             return;
         }
 
         try {
-            List<Object> savedRollback = ConfigHandler.lastRollback.get(user.getName());
+            List<Object> savedRollback = ConfigHandler.savedRollbackStore().resolveForCommand(user, ConfigHandler.lastRollback);
             if (savedRollback != null) {
                 long startTime = (Long) savedRollback.get(0);
                 long endTime = (Long) savedRollback.get(1);
@@ -41,7 +41,7 @@ public class UndoCommand {
                 }
                 String[] undoArgs = savedArgs.clone();
                 boolean valid = true;
-                String subcommand = (undoArgs.length > 0) ? undoArgs[0].toLowerCase(Locale.ROOT) : "";
+                String subcommand = (undoArgs.length > 0 && undoArgs[0] != null) ? undoArgs[0].toLowerCase(Locale.ROOT) : "";
                 if (subcommand.equals("rollback") || subcommand.equals("rb") || subcommand.equals("ro")) {
                     undoArgs[0] = "restore";
                 }

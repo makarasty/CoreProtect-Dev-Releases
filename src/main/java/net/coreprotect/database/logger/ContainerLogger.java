@@ -8,6 +8,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import org.bukkit.Location;
 import org.bukkit.Material;
 import org.bukkit.block.BlockFace;
+import org.bukkit.entity.EntityType;
 import org.bukkit.inventory.ItemStack;
 
 import net.coreprotect.bukkit.BukkitAdapter;
@@ -49,15 +50,23 @@ public class ContainerLogger {
             ItemStack[] contents = null;
             String faceData = null;
 
-            if (BukkitAdapter.ADAPTER.isItemFrame(type)) {
-                contents = (ItemStack[]) ((Object[]) container)[1];
-                faceData = ((BlockFace) ((Object[]) container)[2]).name();
-            }
-            else if (type == Material.JUKEBOX || type == Material.ARMOR_STAND) {
-                contents = (ItemStack[]) ((Object[]) container)[1];
-            }
-            else if (container instanceof ItemStack[]) {
+            if (container instanceof ItemStack[]) {
                 contents = (ItemStack[]) container;
+            }
+            else if (container instanceof Object[]) {
+                Object[] payload = (Object[]) container;
+                if (BukkitAdapter.ADAPTER.isItemFrame(type)) {
+                    if (payload.length > 1 && payload[1] instanceof ItemStack[]) {
+                        contents = (ItemStack[]) payload[1];
+                    }
+                    if (payload.length > 2 && payload[2] instanceof BlockFace) {
+                        faceData = ((BlockFace) payload[2]).name();
+                    }
+                }
+                else if ((type == Material.JUKEBOX || type == Material.ARMOR_STAND)
+                        && payload.length > 1 && payload[1] instanceof ItemStack[]) {
+                    contents = (ItemStack[]) payload[1];
+                }
             }
 
             if (contents == null) {
@@ -79,7 +88,7 @@ public class ContainerLogger {
             boolean duplicateSuppression = Config.getConfig(location.getWorld()).DUPLICATE_SUPPRESSION;
 
             // Check if this is a dispenser with no actual changes
-            if (duplicateSuppression && "#dispenser".equals(player) && Queue.getForceContainerSize(loggingContainerId) == 0 && ItemUtils.compareContainers(oldInventory, newInventory)) {
+            if (duplicateSuppression && ("#dispenser".equals(player) || "#dropper".equals(player)) && Queue.getForceContainerSize(loggingContainerId) == 0 && ItemUtils.compareContainers(oldInventory, newInventory)) {
                 recordDispenserUnchanged(location);
                 if (capture != null) {
                     capture.accept(new PreparedTransaction(type, faceData, location, new ItemStack[0], new ItemStack[0]));
@@ -90,7 +99,7 @@ public class ContainerLogger {
                 return;
             }
 
-            if (duplicateSuppression && "#dispenser".equals(player)) {
+            if (duplicateSuppression && ("#dispenser".equals(player) || "#dropper".equals(player))) {
                 String locationKey = HopperTransactionUtils.getTransactionId(location);
                 ConfigHandler.dispenserPending.remove(locationKey);
                 ConfigHandler.dispenserNoChange.remove(locationKey);
@@ -169,8 +178,12 @@ public class ContainerLogger {
             logTransaction(containerBatch, batchCount, user, type, faceData, added, ItemTransactionActions.ADD, location, preparedTime, clearHopper);
         }
         else {
-            ItemLogger.logTransaction(itemBatch, batchCount, 0, user, location, removed, ItemTransactionActions.REMOVE_ENDER, preparedTime);
-            ItemLogger.logTransaction(itemBatch, batchCount, 0, user, location, added, ItemTransactionActions.ADD_ENDER, preparedTime);
+            String containerKey = Material.ENDER_CHEST.getKey().toString();
+            if (ConfigHandler.isBlacklisted(user) || ConfigHandler.isFilterBlacklisted(user, containerKey)) {
+                return;
+            }
+            ItemLogger.logTransaction(itemBatch, batchCount, 0, user, location, removed, ItemTransactionActions.REMOVE_ENDER, preparedTime, containerKey);
+            ItemLogger.logTransaction(itemBatch, batchCount, 0, user, location, added, ItemTransactionActions.ADD_ENDER, preparedTime, containerKey);
         }
     }
 
@@ -192,7 +205,7 @@ public class ContainerLogger {
         private PreparedTransaction(Material type, String faceData, Location location, ItemStack[] removed, ItemStack[] added) {
             this.type = type;
             this.faceData = faceData;
-            this.location = location.clone();
+            this.location = cloneLocation(location);
             this.time = (int) (System.currentTimeMillis() / 1000L);
             this.removed = ItemUtils.getContainerState(removed);
             this.added = ItemUtils.getContainerState(added);
@@ -203,12 +216,25 @@ public class ContainerLogger {
         }
 
         private void log(ConsumerWriteBatch containerBatch, ConsumerWriteBatch itemBatch, int batchCount, String user, boolean clearHopper) {
-            logContents(containerBatch, itemBatch, batchCount, user, type, faceData, location.clone(), ItemUtils.getContainerState(removed), ItemUtils.getContainerState(added), time, clearHopper);
+            logContents(containerBatch, itemBatch, batchCount, user, type, faceData, cloneLocation(location), ItemUtils.getContainerState(removed), ItemUtils.getContainerState(added), time, clearHopper);
+        }
+
+        private static Location cloneLocation(Location location) {
+            if (location == null) {
+                return null;
+            }
+            Location cloned = location.clone();
+            return cloned != null ? cloned : location;
         }
     }
 
     public static void logEntity(ConsumerWriteBatch preparedStmtContainer, int batchCount, String player, EntitySpawnIdentity identity, EntityContainerTransaction transaction) throws Exception {
-        if (identity == null || transaction == null || ConfigHandler.isBlacklisted(player)) {
+        if (identity == null || transaction == null) {
+            return;
+        }
+        EntityType entityType = transaction.getEntityType();
+        String containerKey = (entityType == null || entityType == EntityType.UNKNOWN) ? null : entityType.getKey().toString();
+        if (ConfigHandler.isBlacklisted(player) || (containerKey != null && ConfigHandler.isFilterBlacklisted(player, containerKey))) {
             return;
         }
 
@@ -222,8 +248,8 @@ public class ContainerLogger {
         subtractSharedItems(oldInventory, newInventory);
         ItemUtils.mergeItems(Material.CHEST, oldInventory);
         ItemUtils.mergeItems(Material.CHEST, newInventory);
-        logEntityTransaction(preparedStmtContainer, batchCount, player, identity, currentLocation, oldInventory, ItemTransactionActions.REMOVE);
-        logEntityTransaction(preparedStmtContainer, batchCount, player, identity, currentLocation, newInventory, ItemTransactionActions.ADD);
+        logEntityTransaction(preparedStmtContainer, batchCount, player, identity, currentLocation, containerKey, oldInventory, ItemTransactionActions.REMOVE);
+        logEntityTransaction(preparedStmtContainer, batchCount, player, identity, currentLocation, containerKey, newInventory, ItemTransactionActions.ADD);
     }
 
     protected static void logTransaction(ConsumerWriteBatch preparedStmt, int batchCount, String user, Material type, String faceData, ItemStack[] items, int action, Location location) {
@@ -232,18 +258,25 @@ public class ContainerLogger {
 
     private static void logTransaction(ConsumerWriteBatch preparedStmt, int batchCount, String user, Material type, String faceData, ItemStack[] items, int action, Location location, Integer preparedTime, boolean clearHopper) {
         try {
-            if (ConfigHandler.isBlacklisted(user)) {
+            String containerKey = type == null ? null : type.getKey().toString();
+            if (items == null || ConfigHandler.isBlacklisted(user) || (containerKey != null && ConfigHandler.isFilterBlacklisted(user, containerKey))) {
                 return;
             }
             boolean success = false;
             for (int slot = 0; slot < items.length; slot++) {
                 ItemStack item = items[slot];
-                if (item == null || item.getAmount() <= 0 || BlockUtils.isAir(item.getType()) || ConfigHandler.isFilterBlacklisted(user, item.getType().getKey().toString())) {
+                Material itemType = item == null ? null : item.getType();
+                if (item == null || item.getAmount() <= 0 || itemType == null || BlockUtils.isAir(itemType)) {
+                    continue;
+                }
+                String itemKey = itemType.getKey().toString();
+                if (ConfigHandler.isFilterBlacklisted(user, itemKey)) {
                     continue;
                 }
 
-                CoreProtectPreLogEvent event = LoggerPreLog.fire(user, location, CoreProtectPreLogEvent.Action.CONTAINER_TRANSACTION, action, item.getType(), null, null);
-                if (event == null || ConfigHandler.isFilterBlacklisted(event.getUser(), item.getType().getKey().toString())) {
+                CoreProtectPreLogEvent event = LoggerPreLog.fire(user, location, CoreProtectPreLogEvent.Action.CONTAINER_TRANSACTION, action, itemType, null, null);
+                if (event == null || (containerKey != null && ConfigHandler.isFilterBlacklisted(event.getUser(), containerKey))
+                        || ConfigHandler.isFilterBlacklisted(event.getUser(), itemKey)) {
                     continue;
                 }
 
@@ -258,12 +291,12 @@ public class ContainerLogger {
                 int x = eventLocation.getBlockX();
                 int y = eventLocation.getBlockY();
                 int z = eventLocation.getBlockZ();
-                int typeId = MaterialUtils.getBlockId(item.getType().name(), true);
+                int typeId = MaterialUtils.getBlockId(itemType.name(), true);
                 ContainerStatement.insert(preparedStmt, batchCount, time, userId, wid, x, y, z, typeId, 0, item.getAmount(), metadata, action, 0);
                 success = true;
             }
 
-            if (clearHopper && success && user.equals("#hopper")) {
+            if (clearHopper && success && "#hopper".equals(user)) {
                 String hopperPush = HopperTransactionUtils.getHopperPushId(location);
                 ConfigHandler.hopperSuccess.remove(hopperPush);
                 ConfigHandler.hopperAbort.remove(hopperPush);
@@ -274,15 +307,24 @@ public class ContainerLogger {
         }
     }
 
-    private static void logEntityTransaction(ConsumerWriteBatch preparedStmt, int batchCount, String user, EntitySpawnIdentity identity, Location currentLocation, ItemStack[] items, int action) throws Exception {
+    private static void logEntityTransaction(ConsumerWriteBatch preparedStmt, int batchCount, String user, EntitySpawnIdentity identity, Location currentLocation, String containerKey, ItemStack[] items, int action) throws Exception {
+        if (items == null) {
+            return;
+        }
         for (int slot = 0; slot < items.length; slot++) {
             ItemStack item = items[slot];
-            if (item == null || item.getAmount() <= 0 || BlockUtils.isAir(item.getType()) || ConfigHandler.isFilterBlacklisted(user, item.getType().getKey().toString())) {
+            Material itemType = item == null ? null : item.getType();
+            if (item == null || item.getAmount() <= 0 || itemType == null || BlockUtils.isAir(itemType)) {
+                continue;
+            }
+            String itemKey = itemType.getKey().toString();
+            if (ConfigHandler.isFilterBlacklisted(user, itemKey)) {
                 continue;
             }
 
-            CoreProtectPreLogEvent event = LoggerPreLog.fire(user, currentLocation, CoreProtectPreLogEvent.Action.CONTAINER_TRANSACTION, action, item.getType(), null, null);
-            if (event == null || ConfigHandler.isFilterBlacklisted(event.getUser(), item.getType().getKey().toString())) {
+            CoreProtectPreLogEvent event = LoggerPreLog.fire(user, currentLocation, CoreProtectPreLogEvent.Action.CONTAINER_TRANSACTION, action, itemType, null, null);
+            if (event == null || (containerKey != null && ConfigHandler.isFilterBlacklisted(event.getUser(), containerKey))
+                    || ConfigHandler.isFilterBlacklisted(event.getUser(), itemKey)) {
                 continue;
             }
 
@@ -304,7 +346,7 @@ public class ContainerLogger {
 
             int userId = UserStatement.getId(preparedStmt, event.getUser(), true);
             int time = (int) (System.currentTimeMillis() / 1000L);
-            int typeId = MaterialUtils.getBlockId(item.getType().name(), true);
+            int typeId = MaterialUtils.getBlockId(itemType.name(), true);
             ContainerStatement.insertEntity(preparedStmt, batchCount, time, userId, identity.getRowId(), wid, x, y, z, typeId, 0, item.getAmount(), metadata, action, 0);
         }
     }

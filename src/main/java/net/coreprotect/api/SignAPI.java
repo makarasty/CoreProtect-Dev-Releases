@@ -29,7 +29,7 @@ public class SignAPI {
             return new ArrayList<>();
         }
 
-        return performLookup(LookupOptions.builder().time(offset).location(location).build());
+        return performLookup(LookupOptions.builder().time(Math.max(0, offset)).location(location).build());
     }
 
     public static List<SignResult> performLookup(LookupOptions options) {
@@ -40,11 +40,12 @@ public class SignAPI {
                 query.append(WorldUtils.getWidIndex("sign"));
             }
             filter.appendWhere(query);
+            filter.appendRollbackWhere(query, "", false);
             List<String> messageBindings = new ArrayList<>();
             query = new StringBuilder(LookupRaw.appendMessageFilters(query.toString(),
                     selected.getTextStartsWithAny(),
                     selected.getTextStartsWithNone(), "sign", messageBindings));
-            query.append(" AND action = ").append(SignActions.PLACE).append(" AND (LENGTH(line_1) > 0 OR LENGTH(line_2) > 0 OR LENGTH(line_3) > 0 OR LENGTH(line_4) > 0 OR LENGTH(line_5) > 0 OR LENGTH(line_6) > 0 OR LENGTH(line_7) > 0 OR LENGTH(line_8) > 0)");
+            query.append(" AND action IN(").append(SignActions.PLACE).append(",").append(SignActions.EDIT).append(") AND (LENGTH(line_1) > 0 OR LENGTH(line_2) > 0 OR LENGTH(line_3) > 0 OR LENGTH(line_4) > 0 OR LENGTH(line_5) > 0 OR LENGTH(line_6) > 0 OR LENGTH(line_7) > 0 OR LENGTH(line_8) > 0)");
             query.append(" ORDER BY ").append(ConfigHandler.getDescendingEventOrder());
             filter.appendLimit(query);
 

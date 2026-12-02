@@ -9,7 +9,6 @@ import org.bukkit.entity.Player;
 
 import net.coreprotect.CoreProtect;
 import net.coreprotect.command.parser.ParserUtils;
-import net.coreprotect.config.ConfigHandler;
 import net.coreprotect.language.Phrase;
 import net.coreprotect.thread.Scheduler;
 import net.coreprotect.utility.Chat;
@@ -21,7 +20,12 @@ import net.coreprotect.utility.WorldUtils;
 public class TeleportCommand {
 
     protected static void runCommand(CommandSender player, boolean permission, String[] args) {
-        int resultc = args.length;
+        runCommand(player, "co", permission, args);
+    }
+
+    protected static void runCommand(CommandSender player, String label, boolean permission, String[] args) {
+        String safeLabel = (label == null || label.trim().isEmpty()) ? "co" : label.trim();
+        int resultc = args == null ? 0 : args.length;
 
         if (!permission) {
             Chat.sendMessage(player, Color.DARK_AQUA + "CoreProtect " + Color.WHITE + "- " + Phrase.build(Phrase.NO_PERMISSION));
@@ -33,19 +37,18 @@ public class TeleportCommand {
             return;
         }
 
-        Object[] teleportThrottle = ConfigHandler.teleportThrottle.get(player.getName());
-        if (teleportThrottle != null && ((boolean) teleportThrottle[0] || System.currentTimeMillis() - (long) teleportThrottle[1] < 500)) {
+        if (CommandThrottle.isTeleportThrottled(player, CommandThrottle.TELEPORT_MILLIS)) {
             Chat.sendMessage(player, Color.DARK_AQUA + "CoreProtect " + Color.WHITE + "- " + Phrase.build(Phrase.COMMAND_THROTTLED));
             return;
         }
 
         if (resultc < 3 || resultc > 5) {
-            sendUsage(player);
+            sendUsage(player, safeLabel);
             return;
         }
 
         Server server = Bukkit.getServer();
-        String firstArgument = args[1].trim();
+        String firstArgument = args[1] == null ? "" : args[1].trim();
         boolean coordinateFirst = resultc == 4 && isCoordinateCharactersOnly(firstArgument);
         World exactWorld = coordinateFirst ? server.getWorld(firstArgument) : null;
         boolean hasWorldArg = resultc == 5 || (resultc == 4 && (!coordinateFirst || exactWorld != null));
@@ -55,7 +58,7 @@ public class TeleportCommand {
         double y = hasY ? parseCoordinate(args[coordStart + 1]) : 0.0;
         double z = parseCoordinate(args[resultc - 1]);
         if (Double.isNaN(x) || Double.isNaN(y) || Double.isNaN(z)) {
-            sendUsage(player);
+            sendUsage(player, safeLabel);
             return;
         }
 
@@ -81,27 +84,43 @@ public class TeleportCommand {
         }
         location.setZ(z);
 
+        CommandThrottle.Claim claim = CommandThrottle.tryAcquireTeleport(player, CommandThrottle.TELEPORT_MILLIS);
+        if (claim == null) {
+            Chat.sendMessage(player, Color.DARK_AQUA + "CoreProtect " + Color.WHITE + "- " + Phrase.build(Phrase.COMMAND_THROTTLED));
+            return;
+        }
+
         int chunkX = location.getBlockX() >> 4;
         int chunkZ = location.getBlockZ() >> 4;
-        Scheduler.runTask(CoreProtect.getInstance(), () -> {
-            if (Bukkit.getServer() != server || !executor.isOnline() || server.getPlayer(executor.getUniqueId()) != executor) {
-                return;
-            }
-            if (!location.getWorld().isChunkLoaded(chunkX, chunkZ)) {
-                location.getWorld().getChunkAt(location);
-            }
+        try {
+            Scheduler.runTask(CoreProtect.getInstance(), () -> {
+                if (Bukkit.getServer() != server || !executor.isOnline() || server.getPlayer(executor.getUniqueId()) != executor) {
+                    return;
+                }
+                if (!location.getWorld().isChunkLoaded(chunkX, chunkZ)) {
+                    location.getWorld().getChunkAt(location);
+                }
 
-            Teleport.performSafeTeleport(executor, location, true);
-        }, location);
-
-        ConfigHandler.teleportThrottle.put(player.getName(), new Object[] { false, System.currentTimeMillis() });
+                Teleport.performSafeTeleport(executor, location, true);
+            }, location);
+        }
+        catch (RuntimeException | Error e) {
+            claim.cancel();
+            throw e;
+        }
+        finally {
+            claim.close();
+        }
     }
 
-    private static void sendUsage(CommandSender player) {
-        Chat.sendMessage(player, Color.DARK_AQUA + "CoreProtect " + Color.WHITE + "- " + Phrase.build(Phrase.MISSING_PARAMETERS, "/co teleport <world> <x> <y> <z>"));
+    private static void sendUsage(CommandSender player, String label) {
+        Chat.sendMessage(player, Color.DARK_AQUA + "CoreProtect " + Color.WHITE + "- " + Phrase.build(Phrase.MISSING_PARAMETERS, "/" + label + " teleport <world> <x> <y> <z>"));
     }
 
     private static double parseCoordinate(String value) {
+        if (value == null) {
+            return Double.NaN;
+        }
         String trimmed = value.trim();
         if (!ParserUtils.isSignedDecimal(trimmed)) {
             return Double.NaN;
