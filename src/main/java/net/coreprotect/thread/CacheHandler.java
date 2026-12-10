@@ -13,6 +13,8 @@ import org.bukkit.World;
 
 import net.coreprotect.command.CommandThrottle;
 import net.coreprotect.config.ConfigHandler;
+import net.coreprotect.listener.block.BlockExplodeListener;
+import net.coreprotect.listener.block.BlockFadeListener;
 import net.coreprotect.listener.player.PlayerDropItemListener;
 import net.coreprotect.listener.player.PlayerInteractListener;
 import net.coreprotect.utility.ErrorReporter;
@@ -144,6 +146,12 @@ public class CacheHandler implements Runnable {
         return source != null && source[1] instanceof String ? (String) source[1] : "";
     }
 
+    public static void clearBlockSource(World world, int x, int y, int z) {
+        if (world != null) {
+            blockSources.remove(locationKey(world, x, y, z));
+        }
+    }
+
     public static void clearBlockSources() {
         blockSources.clear();
     }
@@ -197,6 +205,8 @@ public class CacheHandler implements Runnable {
                             long now = System.currentTimeMillis();
                             PlayerDropItemListener.clearExpiredAttributions(now);
                             PlayerInteractListener.clearExpiredInspectorEvents(now);
+                            BlockExplodeListener.clearExpiredRespawnAnchorInteractions(now);
+                            BlockFadeListener.clearExpiredBrittleIceCache(now);
                             continue;
                         }
 

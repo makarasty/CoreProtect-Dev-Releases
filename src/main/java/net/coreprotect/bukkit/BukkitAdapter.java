@@ -88,6 +88,7 @@ public class BukkitAdapter implements BukkitInterface {
     public static final int BUKKIT_V26_1 = 260100;
     public static final int BUKKIT_V26_2 = 260200;
     public static final int BUKKIT_V26_3 = 260300;
+    public static final int BUKKIT_V26_4 = 260400;
 
     public static int getAdapterVersion(int major, int minor) {
         return getAdapterVersion(major, minor, 0);
@@ -95,6 +96,16 @@ public class BukkitAdapter implements BukkitInterface {
 
     public static int getAdapterVersion(int major, int minor, int patch) {
         return MinecraftVersion.toAdapterVersion(major, minor, patch);
+    }
+
+    protected static boolean hasPublicMethod(Class<?> type, String name, Class<?>... parameters) {
+        try {
+            type.getMethod(name, parameters);
+            return true;
+        }
+        catch (NoSuchMethodException e) {
+            return false;
+        }
     }
 
     /**
@@ -106,16 +117,17 @@ public class BukkitAdapter implements BukkitInterface {
     }
 
     private static final class Registry {
-        private static final AdapterRegistry<BukkitInterface> ADAPTERS = AdapterRegistry.<BukkitInterface>builder(BukkitAdapter::new)
-                .register(MinecraftVersion.of(26, 3), Bukkit_v26_3::new)
-                .register(MinecraftVersion.of(26, 2), Bukkit_v26_2::new)
-                .register(MinecraftVersion.of(1, 21, 11), Bukkit_v1_21_11::new)
-                .register(MinecraftVersion.of(1, 21, 5), Bukkit_v1_21_5::new)
-                .register(MinecraftVersion.of(1, 21), Bukkit_v1_21::new)
-                .register(MinecraftVersion.of(1, 20), Bukkit_v1_20::new)
-                .register(MinecraftVersion.of(1, 19), Bukkit_v1_19::new)
-                .register(MinecraftVersion.of(1, 18), Bukkit_v1_18::new)
-                .register(MinecraftVersion.of(1, 17), Bukkit_v1_17::new)
+        private static final AdapterRegistry<BukkitInterface> ADAPTERS = AdapterRegistry.<BukkitInterface>builder(() -> (BukkitInterface) new BukkitAdapter())
+                .register(MinecraftVersion.of(26, 4), () -> (BukkitInterface) new Bukkit_v26_4())
+                .register(MinecraftVersion.of(26, 3), () -> (BukkitInterface) new Bukkit_v26_3())
+                .register(MinecraftVersion.of(26, 2), () -> (BukkitInterface) new Bukkit_v26_2())
+                .register(MinecraftVersion.of(1, 21, 11), () -> (BukkitInterface) new Bukkit_v1_21_11())
+                .register(MinecraftVersion.of(1, 21, 5), () -> (BukkitInterface) new Bukkit_v1_21_5())
+                .register(MinecraftVersion.of(1, 21), () -> (BukkitInterface) new Bukkit_v1_21())
+                .register(MinecraftVersion.of(1, 20), () -> (BukkitInterface) new Bukkit_v1_20())
+                .register(MinecraftVersion.of(1, 19), () -> (BukkitInterface) new Bukkit_v1_19())
+                .register(MinecraftVersion.of(1, 18), () -> (BukkitInterface) new Bukkit_v1_18())
+                .register(MinecraftVersion.of(1, 17), () -> (BukkitInterface) new Bukkit_v1_17())
                 .build();
     }
 
@@ -712,6 +724,11 @@ public class BukkitAdapter implements BukkitInterface {
     }
 
     @Override
+    public BlockState getExplodedBlockState(BlockExplodeEvent event) {
+        return event.getBlock().getState();
+    }
+
+    @Override
     public void setGlowing(Sign sign, boolean isFront, boolean isGlowing) {
         // Base implementation does nothing
     }
@@ -753,11 +770,16 @@ public class BukkitAdapter implements BukkitInterface {
 
     @Override
     public String getPaintingArtKey(Painting painting) {
+        Art art = painting == null ? null : painting.getArt();
+        if (art == null) {
+            return "";
+        }
+
         try {
-            return painting.getArt().name();
+            return art.name();
         }
         catch (IncompatibleClassChangeError e) {
-            return painting.getArt().toString();
+            return art.toString();
         }
     }
 
@@ -767,7 +789,16 @@ public class BukkitAdapter implements BukkitInterface {
             return null;
         }
 
-        return Art.getByName(name.toUpperCase(Locale.ROOT));
+        try {
+            Method getByName = AdapterMethods.find(Art.class, "getByName", String.class);
+            if (getByName == null) {
+                return null;
+            }
+            return (Art) getByName.invoke(null, name.toUpperCase(Locale.ROOT));
+        }
+        catch (ReflectiveOperationException | LinkageError e) {
+            return null;
+        }
     }
 
     @Override
